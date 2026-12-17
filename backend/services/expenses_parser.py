@@ -393,16 +393,15 @@ def parse_zerodha_tradewise(file_path: str) -> Dict[str, Dict[str, float]]:
 
 
 @file_mtime_cached
-def parse_zerodha_interest_statement(file_path: str) -> Dict[str, float]:
+def parse_zerodha_interest_statement_details(file_path: str) -> Dict[str, Dict[str, float]]:
     """
-    Parse a Zerodha 'RIM544 - Interest Statement' CSV to derive month-end MTF Loan Position.
+    Parse a Zerodha 'RIM544 - Interest Statement' CSV to extract monthly:
+      - mtf_interest : sum of daily 'Interest amount' for that month
+      - mtf_position : 'Funded amount' on the LAST day (highest posting date) in that month
 
-    Logic (same as MStock): for each month take the 'Funded amount' of the LAST day
-    (highest posting date) in that month, which represents the outstanding loan.
+    Date formats handled: 'DD-MM-YYYY', 'YYYY-MM-DD', and 'DD/MM/YYYY'.
 
-    Date formats handled: 'DD-MM-YYYY' and 'YYYY-MM-DD'.
-
-    Returns: { 'YYYY-MM': funded_amount_on_last_day, ... }
+    Returns: { 'YYYY-MM': { 'mtf_interest': float, 'mtf_position': float }, ... }
     """
     if not os.path.exists(file_path):
         return {}
@@ -414,41 +413,77 @@ def parse_zerodha_interest_statement(file_path: str) -> Dict[str, float]:
 
     # Normalise column names (strip whitespace)
     df.columns = [str(c).strip() for c in df.columns]
-    required = {'Posting date', 'Funded amount'}
-    if not required.issubset(set(df.columns)):
+    if 'Posting date' not in df.columns:
+        return {}
+
+    has_funded = 'Funded amount' in df.columns
+    has_interest = 'Interest amount' in df.columns
+    if not has_funded and not has_interest:
         return {}
 
     df['Posting date'] = df['Posting date'].astype(str).str.strip()
-    df['Funded amount'] = pd.to_numeric(df['Funded amount'], errors='coerce')
-    df = df.dropna(subset=['Funded amount'])
+    if has_funded:
+        df['_funded'] = pd.to_numeric(df['Funded amount'], errors='coerce')
+    else:
+        df['_funded'] = pd.NA
+    if has_interest:
+        df['_interest'] = pd.to_numeric(df['Interest amount'], errors='coerce').fillna(0.0)
+    else:
+        df['_interest'] = 0.0
 
-    # Parse to full date for sorting
+    # Parse to full date tuple (year, month, day) for grouping and sorting
     def _to_date_tuple(s: str):
         """Return (year, month, day) tuple for sorting."""
         try:
+            s_clean = s.split(' ')[0].split('T')[0]
             # YYYY-MM-DD
-            if len(s) == 10 and s[4] == '-':
-                y, mo, d = int(s[0:4]), int(s[5:7]), int(s[8:10])
-                return (y, mo, d)
-            # DD-MM-YYYY
-            parts = s.split('-')
-            if len(parts) == 3 and len(parts[2]) == 4:
-                return (int(parts[2]), int(parts[1]), int(parts[0]))
+            if len(s_clean) == 10 and s_clean[4] == '-' and s_clean[7] == '-':
+                return (int(s_clean[0:4]), int(s_clean[5:7]), int(s_clean[8:10]))
+            # DD-MM-YYYY or DD/MM/YYYY
+            sep = '-' if '-' in s_clean else ('/' if '/' in s_clean else None)
+            if sep:
+                parts = s_clean.split(sep)
+                if len(parts) == 3 and len(parts[2]) == 4:
+                    return (int(parts[2]), int(parts[1]), int(parts[0]))
         except Exception:
             pass
         return None
 
     df['_date_tuple'] = df['Posting date'].apply(_to_date_tuple)
     df = df.dropna(subset=['_date_tuple'])
+    if df.empty:
+        return {}
+
+    # Deduplicate by posting date in case the CSV contains duplicate rows
+    df = df.drop_duplicates(subset=['_date_tuple'], keep='first')
     df['_month'] = df['_date_tuple'].apply(lambda t: f"{t[0]:04d}-{t[1]:02d}")
 
-    # For each month, get the funded amount of the latest date
-    result: Dict[str, float] = {}
+    result: Dict[str, Dict[str, float]] = {}
     for m, group in df.groupby('_month'):
-        latest_row = group.loc[group['_date_tuple'].apply(lambda t: t if t else (0,0,0)).idxmax()]
-        result[m] = round(float(latest_row['Funded amount']), 2)
+        mtf_interest = float(group['_interest'].sum()) if has_interest else 0.0
+        funded_group = group.dropna(subset=['_funded']) if has_funded else group.iloc[0:0]
+        if not funded_group.empty:
+            latest_row = funded_group.loc[funded_group['_date_tuple'].idxmax()]
+            mtf_position = float(latest_row['_funded'])
+        else:
+            mtf_position = 0.0
+
+        result[m] = {
+            "mtf_interest": round(mtf_interest, 2),
+            "mtf_position": round(mtf_position, 2),
+        }
 
     return result
+
+
+@file_mtime_cached
+def parse_zerodha_interest_statement(file_path: str) -> Dict[str, float]:
+    """
+    Backwards-compatible wrapper returning only month-end MTF Loan Position
+    ({ 'YYYY-MM': funded_amount_on_last_day, ... }).
+    """
+    details = parse_zerodha_interest_statement_details(file_path)
+    return {m: entry["mtf_position"] for m, entry in details.items()}
 
 
 # ─────────────────────────────────────────────────────────────

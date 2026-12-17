@@ -165,11 +165,12 @@ def get_credentials(current_user: User = Depends(get_current_user), db: Session 
 @router.post("/credentials/test")
 def test_broker_credentials(req: CredentialsRequest, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     broker = req.broker_name.lower()
-    if broker not in ["mstock", "mstock_ka"]:
-        raise HTTPException(status_code=400, detail="Only MStock and Mstock KA credentials testing is supported currently.")
+    if broker not in ["mstock", "mstock_ka", "dhan"]:
+        raise HTTPException(status_code=400, detail="Only MStock, Mstock KA, and Dhan credentials testing is supported currently.")
         
     username = req.username
     password = req.password
+    pin = req.pin
     totp_key = req.totp_key
     api_key = req.api_key
     
@@ -180,7 +181,63 @@ def test_broker_credentials(req: CredentialsRequest, current_user: User = Depend
         if existing and existing.encrypted_username:
             username = decrypt_value(existing.encrypted_username)
         else:
-            raise HTTPException(status_code=400, detail="Username is required.")
+            raise HTTPException(status_code=400, detail="Username / Client ID is required.")
+
+    if broker == "dhan":
+        if password == "********" or not password:
+            password = decrypt_value(existing.encrypted_password) if (existing and existing.encrypted_password) else ""
+        if pin == "********" or not pin:
+            pin = decrypt_value(existing.encrypted_pin) if (existing and existing.encrypted_pin) else ""
+        if totp_key == "********" or not totp_key:
+            totp_key = decrypt_value(existing.encrypted_totp_key) if (existing and existing.encrypted_totp_key) else ""
+
+        if not (pin and totp_key) and not password:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either (6-Digit PIN + TOTP Secret Key) for automatic daily token generation, or an Access Token."
+            )
+
+        from automation.browser import generate_dhan_access_token
+        import requests
+
+        token = generate_dhan_access_token(
+            client_id=username,
+            pin=pin,
+            totp_key=totp_key,
+            existing_token=password
+        )
+        if not token:
+            return {
+                "status": "AUTH_ERROR",
+                "message": "Dhan Token Generation FAILED: Please check your Client ID, 6-Digit PIN, and TOTP Secret Key."
+            }
+
+        # Verify token against Dhan v2 API
+        try:
+            resp = requests.get(
+                "https://api.dhan.co/v2/holdings",
+                headers={"access-token": token, "Accept": "application/json"},
+                timeout=12
+            )
+            if resp.status_code in [200, 404]:
+                # Persist the freshly generated token if existing record exists
+                if existing:
+                    existing.encrypted_password = encrypt_value(token)
+                    db.commit()
+                mode_msg = "Auto-generated fresh 24h token via PIN + TOTP" if (pin and totp_key) else "Verified active Access Token"
+                return {
+                    "status": "SUCCESS",
+                    "message": f"Dhan Connection SUCCESSFUL! ({mode_msg})"
+                }
+            return {
+                "status": "TOKEN_ERROR",
+                "message": f"Dhan API rejected token (HTTP {resp.status_code}): {resp.text}"
+            }
+        except Exception as e:
+            return {
+                "status": "UNKNOWN_ERROR",
+                "message": f"Error verifying Dhan token: {str(e)}"
+            }
             
     if password == "********" or not password:
         if existing and existing.encrypted_password:
@@ -339,13 +396,17 @@ def scan_directory(current_user: User = Depends(get_current_user), db: Session =
             if c.encrypted_api_secret:
                 os.environ[f"{bname}_API_SECRET"] = decrypt_value(c.encrypted_api_secret) or ""
                 
-        # Run background trade sync puller scripts (force=True on explicit manual scan)
+        # Pull current executed orders from all brokers (MStock, Mstock_KA, Zerodha, Dhan)
+        synced_orders = 0
         try:
-            run_trade_pullers(force=True)
+            from services.order_book_tracker import sync_executed_orders
+            synced_orders = sync_executed_orders(force=True)
         except Exception as ep:
-            print("Error running trade pullers during scan:", ep)
+            print("Error syncing current executed orders during scan:", ep)
             
         res = scan_and_import_directory(db)
+        if isinstance(res, dict):
+            res["synced_orders"] = synced_orders
         return res
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -763,6 +824,7 @@ def get_stock_summary(scrip: str, current_user: User = Depends(get_current_user)
             "avg_price": clean_val(holding.avg_price) or 0.0,
             "current_value": clean_val(current_value) or 0.0,
             "ltp": clean_val(ltp) or 0.0,
+            "change_in_ltp_pct": clean_val(live_prices[scrip].get("change_pct")) if scrip in live_prices else 0.0,
             "unrealized_pnl": clean_val(unrealized_pnl) or 0.0,
             "realized_profit": 0.0,
             "realized_loss": 0.0,
@@ -940,6 +1002,7 @@ def get_stock_summary(scrip: str, current_user: User = Depends(get_current_user)
         "action_checked": action_checked,
         "current_value": clean_val(current_value) or 0.0,
         "ltp": clean_val(ltp) or 0.0,
+        "change_in_ltp_pct": clean_val(live_prices[scrip].get("change_pct")) if scrip in live_prices else 0.0,
         "unrealized_pnl": clean_val(unrealized_pnl) or 0.0,
         "realized_profit": clean_val(realized_profit) or 0.0,
         "realized_loss": clean_val(realized_loss) or 0.0,
@@ -1098,37 +1161,28 @@ def bg_scrape(broker: str, cred_id: int, db_session_factory):
         elif broker in ["mstock", "mstock_ka"]:
             holdings = run_mstock_scraper(username, password, pin, totp_key, api_key, api_secret, broker=broker)
         elif broker == "dhan":
+            from automation.browser import generate_dhan_access_token
+            fresh_token = generate_dhan_access_token(
+                client_id=username,
+                pin=pin,
+                totp_key=totp_key,
+                existing_token=password,
+            )
+            if fresh_token and fresh_token != password:
+                cred.encrypted_password = encrypt_value(fresh_token)
+                db.commit()
+                password = fresh_token
             holdings = run_dhan_scraper(username, password, pin, totp_key, api_key, api_secret)
         else:
             holdings = []
 
-        # Also pull tradebook (--force) and re-scan/import transactions for this broker
+        # Sync current executed orders and local directory imports without running historical Console scrapers
         try:
-            import subprocess
-            import sys
-            workspace_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-            bname_env = broker.upper()
-            os.environ[f"{bname_env}_USERNAME"] = username or ""
-            os.environ[f"{bname_env}_PASSWORD"] = password or ""
-            if pin:
-                os.environ[f"{bname_env}_PIN"] = pin
-            if totp_key:
-                os.environ[f"{bname_env}_TOTP_KEY"] = totp_key
-            if api_key:
-                os.environ[f"{bname_env}_API_KEY"] = api_key
-            if api_secret:
-                os.environ[f"{bname_env}_API_SECRET"] = api_secret
-
-            if broker == "zerodha":
-                subprocess.run([sys.executable, "pull_zerodha_trades.py", "--force"], cwd=workspace_root, check=False)
-            elif broker == "mstock":
-                subprocess.run([sys.executable, "pull_mstock_trades.py", "--force"], cwd=workspace_root, check=False)
-            elif broker == "mstock_ka":
-                subprocess.run([sys.executable, "pull_mstock_trades.py", "--broker", "Mstock_KA", "--force"], cwd=workspace_root, check=False)
-
+            from services.order_book_tracker import sync_executed_orders
+            sync_executed_orders(force=True)
             scan_and_import_directory(db)
         except Exception as e_tr:
-            print(f"Error syncing tradebook during {broker} scrape: {e_tr}")
+            print(f"Error syncing current orders during {broker} scrape: {e_tr}")
             
         if automation_states[broker]["status"] == "SUCCESS" and holdings:
             # Clear previous holdings for this broker (using exact database capitalization)
@@ -1592,9 +1646,37 @@ class TargetUpdateRequest(BaseModel):
     date: Optional[str] = None
 
 
+_TARGET_TRIGGERED_AT_CHECKED = False
+
+
+def _ensure_target_triggered_at_column(db: Session):
+    global _TARGET_TRIGGERED_AT_CHECKED
+    if _TARGET_TRIGGERED_AT_CHECKED:
+        return
+    try:
+        from sqlalchemy import text
+        db.execute(text("ALTER TABLE target_settings ADD COLUMN triggered_at TIMESTAMP"))
+        db.commit()
+    except Exception:
+        db.rollback()
+    try:
+        from sqlalchemy import text
+        db.execute(
+            text(
+                "UPDATE target_settings SET triggered_at = COALESCE(updated_at, date) "
+                "WHERE triggered = 1 AND triggered_at IS NULL"
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+    _TARGET_TRIGGERED_AT_CHECKED = True
+
+
 @router.get("/targets")
 def get_targets(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """List all targets with live LTP, distance %, and triggered status computed on the fly."""
+    _ensure_target_triggered_at_column(db)
     targets = db.query(TargetSetting).order_by(TargetSetting.date.desc()).all()
     if not targets:
         return []
@@ -1691,6 +1773,7 @@ def get_targets(current_user: User = Depends(get_current_user), db: Session = De
             "category": t.category,
             "comment": t.comment,
             "triggered": bool(t.triggered),
+            "triggered_at": (t.triggered_at or t.updated_at or t.date) if t.triggered else None,
             "is_triggered_live": is_triggered_live,
             "bookmark": t.bookmark,
             "created_at": t.created_at,
@@ -1792,6 +1875,12 @@ def update_target(target_id: int, req: TargetUpdateRequest, current_user: User =
     if req.bookmark is not None:
         target.bookmark = req.bookmark
     if req.triggered is not None:
+        if req.triggered and not target.triggered:
+            target.triggered_at = datetime.now()
+        elif not req.triggered:
+            target.triggered_at = None
+        elif req.triggered and target.triggered_at is None:
+            target.triggered_at = datetime.now()
         target.triggered = req.triggered
     if req.date is not None:
         try:
@@ -1822,6 +1911,7 @@ def update_target(target_id: int, req: TargetUpdateRequest, current_user: User =
         "category": target.category,
         "comment": target.comment,
         "triggered": bool(target.triggered),
+        "triggered_at": target.triggered_at if target.triggered else None,
         "bookmark": target.bookmark,
         "created_at": target.created_at,
         "updated_at": target.updated_at
@@ -2691,7 +2781,7 @@ def analytics_expenses_interest(
     from services.expenses_parser import (
         parse_mstock_ledger, parse_mstock_tax_pnl,
         parse_zerodha_other_debits, parse_zerodha_tradewise,
-        parse_zerodha_interest_statement, parse_dividend_files
+        parse_zerodha_interest_statement_details, parse_dividend_files
     )
 
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -2786,12 +2876,19 @@ def analytics_expenses_interest(
     # ── Zerodha files ──────────────────────────────────────────
     z_taxpnl_2526 = os.path.join(expense_dir, "taxpnl-RIM544-2025_2026.xlsx")
     z_taxpnl_2627 = os.path.join(expense_dir, "taxpnl-RIM544-2026_2027.xlsx")
-    z_int_2526    = os.path.join(expense_dir, "RIM544 - Interest Statement 2025-2026.csv")
-    z_int_2627    = os.path.join(expense_dir, "RIM544 - Interest Statement 2026-2027.csv")
 
-    zerodha_files_exist = os.path.exists(z_taxpnl_2526) or os.path.exists(z_taxpnl_2627)
+    # Dynamically discover all Zerodha Interest Statement CSVs in expense_dir (e.g. 2025-2026, 2026-2027, ...)
+    z_int_files = []
+    if os.path.exists(expense_dir):
+        for fname in sorted(os.listdir(expense_dir)):
+            fl = fname.lower()
+            if fl.endswith(".csv") and "interest statement" in fl and ("rim544" in fl or "zerodha" in fl):
+                z_int_files.append(os.path.join(expense_dir, fname))
 
-    # Parse Other Debits (MTF interest, DP charges, pledge charges) from both FY files
+    zerodha_int_files_exist = len(z_int_files) > 0
+    zerodha_files_exist = os.path.exists(z_taxpnl_2526) or os.path.exists(z_taxpnl_2627) or zerodha_int_files_exist
+
+    # Parse Other Debits (DP charges, pledge charges; MTF interest fallback only if no Interest Statement CSVs)
     def _merge_other_debits(base, overlay):
         for m, entry in overlay.items():
             if m in base:
@@ -2820,16 +2917,14 @@ def analytics_expenses_interest(
     zerodha_trade = _merge_tradewise(zerodha_trade, parse_zerodha_tradewise(z_taxpnl_2526))
     zerodha_trade = _merge_tradewise(zerodha_trade, parse_zerodha_tradewise(z_taxpnl_2627))
 
-    # Parse Interest Statements (MTF Loan Position — last funded amount of each month)
-    def _merge_mtf_position(base, overlay):
-        for m, amount in overlay.items():
-            # Take the larger of the two (in case of overlap between FY files)
-            base[m] = max(base.get(m, 0.0), amount)
-        return base
-
+    # Parse Interest Statements (Authoritative monthly MTF Interest + month-end MTF Loan Position)
+    zerodha_mtf_interest = {}
     zerodha_mtf_position = {}
-    zerodha_mtf_position = _merge_mtf_position(zerodha_mtf_position, parse_zerodha_interest_statement(z_int_2526))
-    zerodha_mtf_position = _merge_mtf_position(zerodha_mtf_position, parse_zerodha_interest_statement(z_int_2627))
+    for z_int_path in z_int_files:
+        parsed_int = parse_zerodha_interest_statement_details(z_int_path)
+        for m, entry in parsed_int.items():
+            zerodha_mtf_interest[m] = max(zerodha_mtf_interest.get(m, 0.0), entry.get("mtf_interest", 0.0))
+            zerodha_mtf_position[m] = max(zerodha_mtf_position.get(m, 0.0), entry.get("mtf_position", 0.0))
 
     selected_broker = broker or "All"
 
@@ -2856,6 +2951,7 @@ def analytics_expenses_interest(
     zerodha_months = (
         set(zerodha_other.keys()) |
         set(zerodha_trade.keys()) |
+        set(zerodha_mtf_interest.keys()) |
         set(zerodha_mtf_position.keys())
     )
 
@@ -2918,12 +3014,14 @@ def analytics_expenses_interest(
             z_other = zerodha_other.get(m, {"mtf_interest": 0.0, "dp_charges": 0.0, "pledge_charges": 0.0})
             z_trade = zerodha_trade.get(m, {"brokerage": 0.0, "tax_stt": 0.0})
             z_pos   = zerodha_mtf_position.get(m, 0.0)
+            # Authoritative MTF Interest from 'RIM544 - Interest Statement' CSVs when available
+            z_mtf_int = zerodha_mtf_interest.get(m, 0.0) if zerodha_int_files_exist else z_other.get("mtf_interest", 0.0)
         else:
             z_other = {"mtf_interest": 0.0, "dp_charges": 0.0, "pledge_charges": 0.0}
             z_trade = {"brokerage": 0.0, "tax_stt": 0.0}
             z_pos   = 0.0
+            z_mtf_int = 0.0
 
-        z_mtf_int       = z_other.get("mtf_interest",   0.0)
         z_dp            = z_other.get("dp_charges",      0.0)
         z_pledge        = z_other.get("pledge_charges",  0.0)
         z_brokerage     = z_trade.get("brokerage",       0.0)
@@ -4214,7 +4312,258 @@ def get_watchlist_section1(
             })
 
     results.sort(key=lambda x: x["gain_pct"], reverse=True)
+    return _annotate_added_after_10am(results, "section1")
+
+
+WATCHLIST_10AM_BASELINE_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "database",
+    "watchlist_10am_baseline.json"
+)
+
+
+def _annotate_added_after_10am(results: List[dict], section_key: str, force_reset_baseline: bool = False) -> List[dict]:
+    """
+    Tracks the 10:00 AM daily baseline of scripts for `section1` and `section1_loser`.
+    - Before 10:00 AM: continuously records the current list as today's morning baseline; `added_after_10am` is False.
+    - At/after 10:00 AM: locks the 10:00 AM baseline (or initializes it on first access at/after 10:00 AM)
+      and marks any newly entering script not in that baseline with `added_after_10am = True`.
+    """
+    import json
+
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    is_after_10am = now.hour >= 10
+
+    baseline_data = {}
+    if os.path.exists(WATCHLIST_10AM_BASELINE_PATH):
+        try:
+            with open(WATCHLIST_10AM_BASELINE_PATH, "r", encoding="utf-8") as f:
+                baseline_data = json.load(f)
+        except Exception:
+            baseline_data = {}
+
+    if today_str not in baseline_data or not isinstance(baseline_data.get(today_str), dict):
+        # Keep only today's entry to keep file small
+        baseline_data = {today_str: {}}
+
+    today_entry = baseline_data[today_str]
+    curr_scripts = [str(r.get("script") or "") for r in results if r.get("script")]
+
+    sec_entry = today_entry.get(section_key)
+    changed = False
+
+    if not is_after_10am or force_reset_baseline or not sec_entry:
+        today_entry[section_key] = {
+            "scripts": curr_scripts,
+            "locked_after_10am": is_after_10am,
+            "updated_at": now.strftime("%Y-%m-%d %H:%M:%S")
+        }
+        changed = True
+    elif not sec_entry.get("locked_after_10am"):
+        sec_entry["locked_after_10am"] = True
+        sec_entry["locked_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        changed = True
+
+    if changed:
+        try:
+            os.makedirs(os.path.dirname(WATCHLIST_10AM_BASELINE_PATH), exist_ok=True)
+            with open(WATCHLIST_10AM_BASELINE_PATH, "w", encoding="utf-8") as f:
+                json.dump(baseline_data, f, indent=2)
+        except Exception as e:
+            print(f"Error saving watchlist 10AM baseline: {e}")
+
+    baseline_scripts = set(today_entry.get(section_key, {}).get("scripts", []))
+    for r in results:
+        r["added_after_10am"] = bool(is_after_10am and r.get("script") not in baseline_scripts)
+
     return results
+
+
+@router.get("/watchlist/section1-loser")
+def get_watchlist_section1_loser(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    WatchlistComment.__table__.create(bind=engine, checkfirst=True)
+    comments_map = {c.script: c.comment for c in db.query(WatchlistComment).all()}
+
+    latest_orders = get_today_latest_orders_by_script(db)
+    holdings = db.query(Holding).all()
+    if not holdings:
+        return []
+
+    scrips = [h.script for h in holdings]
+    live_prices = {}
+    try:
+        live_prices = fetch_live_prices(scrips)
+    except Exception as e:
+        print(f"Error fetching live prices for section1_loser watchlist: {e}")
+
+    unique_scrips = list(dict.fromkeys(scrips))
+    all_txs = db.query(Transaction).filter(Transaction.script.in_(unique_scrips)).all()
+    txs_by_script = {}
+    for t in all_txs:
+        if t.script not in txs_by_script:
+            txs_by_script[t.script] = []
+        txs_by_script[t.script].append(t)
+
+    holdings_by_script = {}
+    for h in holdings:
+        if h.script not in holdings_by_script:
+            holdings_by_script[h.script] = []
+        holdings_by_script[h.script].append(h)
+
+    mf_matches = {}
+    try:
+        live_holdings_dicts = [
+            {
+                "script": h.script,
+                "broker": h.broker,
+                "quantity": h.quantity,
+                "avg_price": h.avg_price,
+                "ltp": h.ltp,
+            }
+            for h in holdings
+        ]
+        mf_matches = mf_engine.get_matching_funds_for_holdings(live_holdings_dicts)
+    except Exception as e_mf:
+        print(f"Error computing MF matches for watchlist section1_loser: {e_mf}")
+    order_map = {"H": 0, "P": 1, "Q": 2, "J": 3, "HV": 4, "HS": 5, "IC": 6}
+
+    results = []
+    for script, script_holdings in holdings_by_script.items():
+        active_holdings = [h for h in script_holdings if h.quantity is not None and h.quantity > 0]
+        if not active_holdings:
+            continue
+
+        ref_h = active_holdings[0]
+        ltp = live_prices[script]["price"] if (script in live_prices and live_prices[script]["price"] > 0) else ref_h.ltp
+        change_pct = live_prices[script]["change_pct"] if (script in live_prices) else 0.0
+        if ltp is None or ltp == 0:
+            ltp = ref_h.avg_price
+
+        txs = txs_by_script.get(script, [])
+        open_buys = []
+        if txs:
+            settlement = compute_lifo_settlement(txs)
+            open_buys = [r for r in settlement if r.get("comment") == "Unsettled" and r.get("type") == "Buy" and r.get("buy_date") is not None]
+
+        latest_tx_type = "BUY"
+        if not txs:
+            buying_date = None
+            buying_price = ref_h.avg_price
+            remaining_qty = ref_h.quantity
+            broker = ref_h.broker
+            is_partial = False
+        else:
+            latest_date = max(t.transaction_date.date() for t in txs)
+            same_date_txs = [t for t in txs if t.transaction_date.date() == latest_date]
+            latest_tx = max(same_date_txs, key=lambda t: t.transaction_date)
+            latest_tx_type = latest_tx.buy_sell.upper()
+
+            most_recent_open_buy = max(open_buys, key=lambda x: x["buy_date"]) if open_buys else None
+            if (
+                latest_tx_type == "BUY"
+                and most_recent_open_buy is not None
+                and most_recent_open_buy["buy_date"].date() == latest_date
+            ):
+                buying_date = most_recent_open_buy["buy_date"]
+                buying_price = most_recent_open_buy["price"]
+                remaining_qty = most_recent_open_buy["qty"]
+                broker = most_recent_open_buy.get("broker") or ref_h.broker
+
+                orig_lot_qty = sum(
+                    t.quantity for t in txs
+                    if t.buy_sell.upper() == "BUY"
+                    and t.transaction_date.date() == buying_date.date()
+                    and (t.broker or "").strip().lower() == (broker or "").strip().lower()
+                )
+                is_partial = bool(orig_lot_qty > 0 and remaining_qty < orig_lot_qty)
+            else:
+                type_txs = [t for t in same_date_txs if t.buy_sell.upper() == latest_tx_type]
+                lot_qty = sum(t.quantity for t in type_txs)
+                lot_val = sum(t.quantity * t.price for t in type_txs)
+                buying_date = latest_tx.transaction_date
+                buying_price = (lot_val / lot_qty) if lot_qty > 0 else latest_tx.price
+                remaining_qty = lot_qty
+                broker = latest_tx.broker or ref_h.broker
+                is_partial = False
+
+        gain = 0.0
+        if buying_price and buying_price > 0:
+            gain = ((ltp - buying_price) / buying_price) * 100.0
+
+        # Show stocks that are 4% or more down from latest Buy or Sell
+        if gain <= -4.0:
+            value = remaining_qty * ltp
+            total_script_qty = (
+                sum(b["qty"] for b in open_buys)
+                if open_buys
+                else sum(h.quantity for h in active_holdings if h.quantity)
+            )
+            total_market_value = int(total_script_qty * ltp) if total_script_qty > 0 else 0
+            lot_value_pct = round((value / (total_script_qty * ltp)) * 100.0, 1) if (total_script_qty * ltp) > 0 else 0.0
+            potential_profit = remaining_qty * (ltp - buying_price) if buying_price else 0.0
+
+            action_checked, action_type = resolve_watchlist_action(script, 'section1_loser', latest_orders, db)
+
+            scrip_matches = list(mf_matches.get(script, []))
+            scrip_matches.sort(key=lambda x: order_map.get(x["fund_code"], 99))
+            cleaned_matches = []
+            for m in scrip_matches:
+                cleaned_matches.append({
+                    "fund_code": m["fund_code"],
+                    "fund_name": m["fund_name"],
+                    "mf_category": m.get("mf_category") or ("Value" if m["fund_code"] in ["HV", "HS", "IC"] else "Flexicap"),
+                    "latest_value": float(m["latest_value"]) if (pd.notna(m["latest_value"]) and m["latest_value"] == m["latest_value"]) else 0.0,
+                    "change_1m": float(m["change_1m"]) if (pd.notna(m["change_1m"]) and m["change_1m"] == m["change_1m"]) else 0.0,
+                    "change_1m_pct": float(m["change_1m_pct"]) if (pd.notna(m["change_1m_pct"]) and m["change_1m_pct"] == m["change_1m_pct"]) else 0.0,
+                    "change_2m": float(m["change_2m"]) if (pd.notna(m["change_2m"]) and m["change_2m"] == m["change_2m"]) else 0.0,
+                    "change_2m_pct": float(m["change_2m_pct"]) if (pd.notna(m["change_2m_pct"]) and m["change_2m_pct"] == m["change_2m_pct"]) else 0.0,
+                    "change_3m": float(m["change_3m"]) if (pd.notna(m["change_3m"]) and m["change_3m"] == m["change_3m"]) else 0.0,
+                    "change_3m_pct": float(m["change_3m_pct"]) if (pd.notna(m["change_3m_pct"]) and m["change_3m_pct"] == m["change_3m_pct"]) else 0.0,
+                    "trend_3m": m["trend_3m"],
+                    "portfolio_signal": m.get("portfolio_signal", "Active")
+                })
+
+            flexi_count = len(set(m["fund_code"] for m in cleaned_matches if m.get("mf_category") == "Flexicap" or m["fund_code"] in ["H", "P", "Q", "J"]))
+            value_count = len(set(m["fund_code"] for m in cleaned_matches if m.get("mf_category") == "Value" or m["fund_code"] in ["HV", "HS", "IC"]))
+            badge_parts = []
+            if flexi_count > 0:
+                badge_parts.append(f"F{flexi_count}")
+            if value_count > 0:
+                badge_parts.append(f"V{value_count}")
+            mf_badge = "|".join(badge_parts) if badge_parts else None
+
+            results.append({
+                "buying_date": buying_date,
+                "latest_tx_type": latest_tx_type,
+                "script": script,
+                "broker": broker,
+                "mf_badge": mf_badge,
+                "mf_flexi_count": flexi_count,
+                "mf_value_count": value_count,
+                "mutual_funds": cleaned_matches,
+                "total_market_value": total_market_value,
+                "lot_value_pct": lot_value_pct,
+                "buying_price": buying_price,
+                "change_in_ltp_pct": change_pct,
+                "ltp": ltp,
+                "gain_pct": gain,
+                "quantity": remaining_qty,
+                "value": value,
+                "potential_profit": potential_profit,
+                "action_checked": action_checked,
+                "action_type": action_type,
+                "tag_type": "AUTOMATED",
+                "is_partial": is_partial,
+                "comment": comments_map.get(script, "")
+            })
+
+    # Sort ascending by gain_pct so the biggest dippers (e.g. -12%, -8%, -4%) appear at the top
+    results.sort(key=lambda x: x["gain_pct"])
+    return _annotate_added_after_10am(results, "section1_loser")
 
 
 class WatchlistCommentRequest(BaseModel):
@@ -4264,7 +4613,8 @@ def export_watchlist_section1(
         for r in rows_data:
             raw_script = str(r.get("script") or "").split("|")[0].strip()
             clean_ticker = raw_script[:-3] if raw_script.upper().endswith("-EQ") else raw_script
-            stock_display = f"{clean_ticker} | Partially Settled" if r.get("is_partial") else clean_ticker
+            base_display = f"{clean_ticker} | Partially Settled" if r.get("is_partial") else clean_ticker
+            stock_display = f"🆕 {base_display}" if r.get("added_after_10am") else base_display
             b_date = r.get("buying_date")
             if b_date:
                 b_date_str = str(b_date)[:10]
@@ -5045,8 +5395,24 @@ def delete_attachment(
 from services.fo_service import (
     get_nifty_fo_dashboard_data,
     get_nifty_contract_history,
+    get_nifty_fo_spread_closing_trends,
     sync_zerodha_fo_console_tradebook,
 )
+
+
+@router.get("/fo/nifty/spread-trends")
+def get_nifty_fo_spread_trends_endpoint(
+    refresh: bool = False,
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Returns last 12 months daily closing price Net Credit series for each open Nifty F&O spread
+    (e.g., DEC 2026 PE, MAR 2027 PE, DEC 2027 CE).
+    """
+    try:
+        return get_nifty_fo_spread_closing_trends(refresh=refresh)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load Nifty F&O spread trends: {str(e)}")
 
 
 @router.get("/fo/nifty")
@@ -5184,5 +5550,25 @@ def pull_latest_news_report(
         return report
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to pull latest news: {str(e)}")
+
+
+# --- Commodity (Dhan Gold & Silver Futures) Endpoints ---
+
+@router.get("/commodity/summary")
+def get_commodity_summary(
+    refresh: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Returns live open positions, historical settled future trades, and Gold vs Silver
+    booked/running P&L analytics for Dhan MCX Futures.
+    """
+    try:
+        from services.commodity_service import get_commodity_futures_data
+        return get_commodity_futures_data(db=db, force_refresh=refresh)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load commodity summary: {str(e)}")
+
 
 

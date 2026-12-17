@@ -593,6 +593,19 @@ const TargetSetting: React.FC<TargetSettingProps> = ({ onViewStock }) => {
       )
     },
     {
+      field: 'ltp',
+      headerName: 'LTP',
+      headerClass: 'target-ltp-divider-header',
+      flex: 0.6,
+      minWidth: 60,
+      cellStyle: { borderLeft: '2px solid rgba(255,215,0,0.3)' },
+      cellRenderer: (p: any) => (
+        <span style={{ display: 'block', textAlign: 'right', width: '100%' }}>
+          {fmtNoDecimals(p.value)}
+        </span>
+      )
+    },
+    {
       headerName: 'LTP Chg %',
       flex: 0.8,
       minWidth: 90,
@@ -609,6 +622,13 @@ const TargetSetting: React.FC<TargetSettingProps> = ({ onViewStock }) => {
           </span>
         );
       }
+    },
+    {
+      field: 'distance_pct',
+      headerName: 'Distance (%)',
+      flex: 1.5,
+      minWidth: 160,
+      cellRenderer: (p: any) => <DistanceCell value={p.value} />
     },
     {
       field: 'type',
@@ -642,24 +662,6 @@ const TargetSetting: React.FC<TargetSettingProps> = ({ onViewStock }) => {
           {fmt(p.value)}
         </span>
       )
-    },
-    {
-      field: 'ltp',
-      headerName: 'LTP',
-      flex: 0.6,
-      minWidth: 60,
-      cellRenderer: (p: any) => (
-        <span style={{ display: 'block', textAlign: 'right', width: '100%' }}>
-          {fmtNoDecimals(p.value)}
-        </span>
-      )
-    },
-    {
-      field: 'distance_pct',
-      headerName: 'Distance (%)',
-      flex: 1.5,
-      minWidth: 160,
-      cellRenderer: (p: any) => <DistanceCell value={p.value} />
     },
     {
       field: 'category',
@@ -731,6 +733,21 @@ const TargetSetting: React.FC<TargetSettingProps> = ({ onViewStock }) => {
           </Box>
         );
       }
+    },
+    {
+      field: 'triggered_at',
+      headerName: 'Triggered Date',
+      flex: 0.85,
+      minWidth: 105,
+      valueGetter: (params: any) => {
+        if (!params.data?.triggered) return null;
+        return params.data.triggered_at || params.data.updated_at || params.data.date || null;
+      },
+      cellRenderer: (p: any) => (
+        <span style={{ display: 'block', textAlign: 'center', width: '100%', color: p.value ? '#10b981' : '#64748b', fontWeight: p.value ? 600 : 400 }}>
+          {p.value ? new Date(p.value).toLocaleDateString('en-IN') : '—'}
+        </span>
+      )
     },
     {
       field: 'bookmark',
@@ -932,6 +949,7 @@ const TargetSetting: React.FC<TargetSettingProps> = ({ onViewStock }) => {
           '& .ag-header-cell-text': { color: '#f8fafc !important', fontWeight: 600 },
           '& .ag-header-cell-label': { color: '#f8fafc !important' },
           '& .ag-header-icon': { color: '#94a3b8 !important' },
+          '& .target-ltp-divider-header': { borderLeft: '2px solid rgba(255,215,0,0.3) !important' },
           '& .ag-row': { transition: 'background 0.15s' },
           '& .ag-row:hover': { bgcolor: 'rgba(41,98,255,0.05) !important' },
         }}

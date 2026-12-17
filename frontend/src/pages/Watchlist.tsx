@@ -118,6 +118,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
   const [popoverStock, setPopoverStock] = useState<string>('');
   const [activeTab, setActiveTab] = useState(0);
   const [section1Data, setSection1Data] = useState<any[]>([]);
+  const [section1LoserData, setSection1LoserData] = useState<any[]>([]);
   const [section2Data, setSection2Data] = useState<{ top_movers: any[]; bottom_movers: any[] }>({
     top_movers: [],
     bottom_movers: []
@@ -153,6 +154,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
   // Sorting state per table
   const [sortConfig, setSortConfig] = useState<Record<string, SortState>>({
     section1: { field: 'gain_pct', dir: 'desc' },
+    section1_loser: { field: 'gain_pct', dir: 'asc' },
     section2_top: { field: 'change_in_ltp_pct', dir: 'desc' },
     section2_bottom: { field: 'change_in_ltp_pct', dir: 'asc' },
     section3_top: { field: 'dip_pct', dir: 'desc' },
@@ -163,6 +165,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
   // Action (24h) filter state per table
   const [actionFilter, setActionFilter] = useState<Record<string, ActionFilterValue>>({
     section1: 'all',
+    section1_loser: 'all',
     section2_top: 'all',
     section2_bottom: 'all',
     section3_top: 'all',
@@ -329,6 +332,15 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
     }
   };
 
+  const fetchSection1Loser = async () => {
+    try {
+      const res = await axios.get('/api/watchlist/section1-loser');
+      setSection1LoserData(res.data || []);
+    } catch (e) {
+      console.error('Failed to fetch section1_loser:', e);
+    }
+  };
+
   const fetchSection2 = async (num: number) => {
     try {
       const res = await axios.get(`/api/watchlist/section2?N=${num}`);
@@ -369,6 +381,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
     setLoading(true);
     await Promise.all([
       fetchSection1(),
+      fetchSection1Loser(),
       fetchSection2(currentN),
       fetchSection3(currentN, txType),
       fetchSection4(section4N),
@@ -393,6 +406,12 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
       // Update state locally
       if (section === 'section1') {
         setSection1Data(prev =>
+          prev.map(item =>
+            item.script === script ? { ...item, action_checked: newChecked, action_type: newChecked ? 'MANUAL' : null } : item
+          )
+        );
+      } else if (section === 'section1_loser') {
+        setSection1LoserData(prev =>
           prev.map(item =>
             item.script === script ? { ...item, action_checked: newChecked, action_type: newChecked ? 'MANUAL' : null } : item
           )
@@ -468,6 +487,9 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
 
   const handleCommentChange = (script: string, newComment: string) => {
     setSection1Data(prev =>
+      prev.map(item => (item.script === script ? { ...item, comment: newComment } : item))
+    );
+    setSection1LoserData(prev =>
       prev.map(item => (item.script === script ? { ...item, comment: newComment } : item))
     );
     if (commentSaveTimers.current[script]) {
@@ -553,6 +575,12 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
     'section1',
     SECTION1_COLUMNS
   );
+  const displaySection1Loser = applyFilterAndSort(
+    enrichRowsWithTargetsAndMf(section1LoserData, true),
+    'section1_loser',
+    SECTION1_COLUMNS
+  );
+  const activeSection1Rows = activeTab === 1 ? displaySection1Loser : displaySection1;
   const displaySection2Top = applyFilterAndSort(
     enrichRowsWithTargetsAndMf(section2Data.top_movers),
     'section2_top',
@@ -579,10 +607,11 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
     SECTION4_COLUMNS
   );
 
-  // TradingView Watchlist string for Section 1 (strips -EQ and any "| Partially Settled" suffix)
+  // TradingView Watchlist string for Section 1 / Section 1 Loser (strips -EQ and any "| Partially Settled" suffix)
   const section1TradingViewString = useMemo(() => {
-    if (!displaySection1 || displaySection1.length === 0) return '';
-    const rawSymbols = displaySection1
+    const sourceRows = activeTab === 1 ? displaySection1Loser : displaySection1;
+    if (!sourceRows || sourceRows.length === 0) return '';
+    const rawSymbols = sourceRows
       .map((r: any) => {
         let sym = String(r.script || '').split('|')[0].trim();
         if (sym.toUpperCase().endsWith('-EQ')) {
@@ -593,7 +622,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
       .filter(Boolean);
     const uniqueSymbols = Array.from(new Set(rawSymbols));
     return uniqueSymbols.join(', ');
-  }, [displaySection1]);
+  }, [activeTab, displaySection1, displaySection1Loser]);
 
   const handleCopySection1Watchlist = () => {
     if (!section1TradingViewString) return;
@@ -605,15 +634,19 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
   const handleExportSection1Excel = async () => {
     try {
       setExportingSection1(true);
+      const sourceRows = activeTab === 1 ? displaySection1Loser : displaySection1;
       const response = await axios.post(
         '/api/watchlist/section1/export',
-        { rows: displaySection1 },
+        { rows: sourceRows },
         { responseType: 'blob' }
       );
       const url = window.URL.createObjectURL(new Blob([response.data]));
       const link = document.createElement('a');
       link.href = url;
-      link.setAttribute('download', 'Watchlist_LIFO_Profit_Booker.xlsx');
+      link.setAttribute(
+        'download',
+        activeTab === 1 ? 'Watchlist_LIFO_Looser.xlsx' : 'Watchlist_LIFO_Profit_Booker.xlsx'
+      );
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -676,8 +709,9 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
   };
 
   const handleBatchCaptureScreener = async () => {
-    if (!displaySection1 || displaySection1.length === 0) return;
-    const scripts = displaySection1.map(r => cleanScreenerSymbol(r.script)).filter(Boolean);
+    const sourceRows = activeTab === 1 ? displaySection1Loser : displaySection1;
+    if (!sourceRows || sourceRows.length === 0) return;
+    const scripts = sourceRows.map(r => cleanScreenerSymbol(r.script)).filter(Boolean);
     try {
       setBatchCapturing(true);
       if (showToast) {
@@ -968,14 +1002,14 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
     );
   };
 
-  // Computed Section 1 Aggregates (reflecting active filter)
-  const totalPotentialProfit = displaySection1.reduce(
+  // Computed Section 1 / Section 1 Loser Aggregates (reflecting active filter)
+  const totalPotentialProfit = activeSection1Rows.reduce(
     (acc, curr) => acc + (curr.potential_profit || 0),
     0
   );
   const avgGain =
-    displaySection1.length > 0
-      ? displaySection1.reduce((acc, curr) => acc + (curr.gain_pct || 0), 0) / displaySection1.length
+    activeSection1Rows.length > 0
+      ? activeSection1Rows.reduce((acc, curr) => acc + (curr.gain_pct || 0), 0) / activeSection1Rows.length
       : 0;
 
   return (
@@ -990,16 +1024,16 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
           </Typography>
         </Box>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
-          {activeTab === 0 && (
+          {(activeTab === 0 || activeTab === 1) && (
             <>
-              <Tooltip title="Pre-capture Screener.in PE/EPS & Peer Comparison screenshots for all Section 1 stocks not cached within the last 90 days">
+              <Tooltip title="Pre-capture Screener.in PE/EPS & Peer Comparison screenshots for all visible stocks not cached within the last 90 days">
                 <span>
                   <Button
                     variant="outlined"
                     size="small"
                     startIcon={batchCapturing ? <CircularProgress size={14} color="inherit" /> : <CameraAltIcon />}
                     onClick={handleBatchCaptureScreener}
-                    disabled={batchCapturing || displaySection1.length === 0}
+                    disabled={batchCapturing || activeSection1Rows.length === 0}
                     sx={{
                       borderRadius: 2,
                       px: 2,
@@ -1020,7 +1054,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                 size="small"
                 startIcon={<DownloadIcon />}
                 onClick={handleExportSection1Excel}
-                disabled={exportingSection1 || displaySection1.length === 0}
+                disabled={exportingSection1 || activeSection1Rows.length === 0}
                 sx={{ borderRadius: 2, px: 2, height: 38, whiteSpace: 'nowrap', fontWeight: 600 }}
               >
                 {exportingSection1 ? 'Exporting...' : 'Export Excel'}
@@ -1074,6 +1108,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
         sx={{ mb: 3, borderBottom: '1px solid #2a2e43' }}
       >
         <Tab label="Section 1: LIFO Profit Booker" sx={{ fontWeight: 600 }} />
+        <Tab label="Section 1 : LIFO Looser" sx={{ fontWeight: 600 }} />
         <Tab label="Section 2: Portfolio Movers" sx={{ fontWeight: 600 }} />
         <Tab label="Section 3: Portfolio Dips" sx={{ fontWeight: 600 }} />
         <Tab label="Section 4: Re-entry Opportunities" sx={{ fontWeight: 600 }} />
@@ -1085,18 +1120,22 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
         </Box>
       ) : (
         <Box>
-          {activeTab === 0 && (
+          {(activeTab === 0 || activeTab === 1) && (
             <Box>
               {/* Aggregates row */}
               <Grid container spacing={2} sx={{ mb: 3 }}>
                 {[
-                  { label: 'Watchlist Candidates', val: displaySection1.length, color: '#2962ff' },
+                  { label: 'Watchlist Candidates', val: activeSection1Rows.length, color: '#2962ff' },
                   {
-                    label: 'Total Potential Profit',
+                    label: activeTab === 1 ? 'Total Unrealized Dip' : 'Total Potential Profit',
                     val: fmt(totalPotentialProfit),
-                    color: '#10b981'
+                    color: totalPotentialProfit >= 0 ? '#10b981' : '#ef4444'
                   },
-                  { label: 'Average Candidate Gain', val: `${avgGain.toFixed(2)}%`, color: '#f59e0b' }
+                  {
+                    label: activeTab === 1 ? 'Average Candidate Dip' : 'Average Candidate Gain',
+                    val: `${avgGain.toFixed(2)}%`,
+                    color: '#f59e0b'
+                  }
                 ].map(card => (
                   <Grid size={{ xs: 12, sm: 4 }} key={card.label}>
                     <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2 }}>
@@ -1123,14 +1162,17 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                   <Table size="small">
                     <TableHead>
                       <TableRow sx={{ bgcolor: '#161824' }}>
-                        {SECTION1_COLUMNS.map(col => renderTableHeaderCell('section1', col, 11, 1.5))}
+                        {SECTION1_COLUMNS.map(col =>
+                          renderTableHeaderCell(activeTab === 1 ? 'section1_loser' : 'section1', col, 11, 1.5)
+                        )}
                       </TableRow>
                     </TableHead>
                     <TableBody>
-                      {displaySection1.length > 0 ? (
-                        displaySection1.map((row, i) => {
+                      {activeSection1Rows.length > 0 ? (
+                        activeSection1Rows.map((row, i) => {
                           const isManual = row.tag_type === 'MANUAL';
                           const ltpChg = row.change_in_ltp_pct ?? 0;
+                          const sectionKey = activeTab === 1 ? 'section1_loser' : 'section1';
                           return (
                             <TableRow key={row.script || i} sx={{ '&:hover': { bgcolor: 'rgba(41,98,255,0.05)' } }}>
                               <TableCell sx={{ borderBottom: '1px solid #2a2e43', fontSize: 12, whiteSpace: 'nowrap' }}>
@@ -1159,6 +1201,11 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                                 }}
                               >
                                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, whiteSpace: 'nowrap' }}>
+                                  {row.added_after_10am && (
+                                    <Tooltip title="Added to this list after 10:00 AM today" arrow>
+                                      <span style={{ fontSize: 14, lineHeight: 1, cursor: 'help' }}>🆕</span>
+                                    </Tooltip>
+                                  )}
                                   <span
                                     style={{ color: '#2962ff', cursor: 'pointer', whiteSpace: 'nowrap' }}
                                     onClick={() => onViewStock(row.script)}
@@ -1245,7 +1292,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                                   <Checkbox
                                     checked={row.action_checked}
                                     onChange={() =>
-                                      handleActionToggle(row.script, 'section1', row.action_checked)
+                                      handleActionToggle(row.script, sectionKey, row.action_checked)
                                     }
                                     sx={{
                                       p: 0.5,
@@ -1321,7 +1368,9 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                       ) : (
                         <TableRow>
                           <TableCell colSpan={15} align="center" sx={{ py: 6, color: 'text.secondary' }}>
-                            No matching profit booking candidates currently.
+                            {activeTab === 1
+                              ? 'No holdings currently down 4% or more from latest Buy or Sell.'
+                              : 'No matching profit booking candidates currently.'}
                           </TableCell>
                         </TableRow>
                       )}
@@ -1330,7 +1379,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                 </CardContent>
               </Card>
 
-              {/* TradingView Watchlist Extraction Tool (Section 1 only) */}
+              {/* TradingView Watchlist Extraction Tool (Section 1 / Section 1 Loser) */}
               <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2, p: 3, mt: 3 }}>
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1.5, flexWrap: 'wrap', gap: 1 }}>
                   <Typography variant="subtitle1" sx={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -1349,7 +1398,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                       size="small"
                       startIcon={<DownloadIcon />}
                       onClick={handleExportSection1Excel}
-                      disabled={exportingSection1 || displaySection1.length === 0}
+                      disabled={exportingSection1 || activeSection1Rows.length === 0}
                       sx={{ borderRadius: 2, px: 2, py: 0.7, whiteSpace: 'nowrap', textTransform: 'none', fontWeight: 600 }}
                     >
                       {exportingSection1 ? 'Exporting...' : 'Export Excel'}
@@ -1372,7 +1421,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
                         }
                       }
                     }}
-                    placeholder="No stocks visible in Section 1..."
+                    placeholder="No stocks visible in current section..."
                     sx={{ '& .MuiOutlinedInput-root': { borderRadius: 2 } }}
                   />
                   <Tooltip title="Copy string for TradingView watchlist import">
@@ -1399,7 +1448,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
             </Box>
           )}
 
-          {activeTab === 1 && (
+          {activeTab === 2 && (
             <Box>
               {/* Controls bar */}
               <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2, mb: 3 }}>
@@ -1706,7 +1755,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
             </Box>
           )}
 
-          {activeTab === 2 && (
+          {activeTab === 3 && (
             <Box>
               {/* Controls bar */}
               <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2, mb: 3 }}>
@@ -2048,7 +2097,7 @@ const Watchlist: React.FC<WatchlistProps> = ({ onViewStock, showToast }) => {
           {/* ======================================================= */}
           {/*  Section 4 — Re-entry Opportunities                      */}
           {/* ======================================================= */}
-          {activeTab === 3 && (
+          {activeTab === 4 && (
             <Box>
               {/* Controls bar */}
               <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2, mb: 3 }}>

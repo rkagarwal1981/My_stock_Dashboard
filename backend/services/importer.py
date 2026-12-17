@@ -19,43 +19,15 @@ if not os.path.exists(SCAN_DIR) or not any(f.lower().endswith(('.csv', '.xlsx', 
 
 def run_trade_pullers(force: bool = False):
     """
-    Runs pull_zerodha_trades.py and pull_mstock_trades.py scripts in the workspace root.
+    Pulls current/today's executed orders from all brokers (MStock, Mstock_KA, Zerodha, Dhan)
+    via live broker APIs without running the historical Zerodha Console tradebook scraper.
     """
-    import subprocess
-    import sys
-    
-    workspace_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    python_exe = sys.executable
-    
-    # Run MStock trade sync
-    cmd_mstock = [python_exe, "pull_mstock_trades.py"]
-    if force:
-        cmd_mstock.append("--force")
     try:
-        print("Running pull_mstock_trades.py...")
-        subprocess.run(cmd_mstock, cwd=workspace_root, check=False)
+        from services.order_book_tracker import sync_executed_orders
+        print("Syncing current executed orders from all brokers...")
+        sync_executed_orders(force=True)
     except Exception as e:
-        print(f"Error running pull_mstock_trades.py: {e}")
-        
-    # Run Mstock_KA trade sync
-    cmd_mstock_ka = [python_exe, "pull_mstock_trades.py", "--broker", "Mstock_KA"]
-    if force:
-        cmd_mstock_ka.append("--force")
-    try:
-        print("Running pull_mstock_trades.py for Mstock_KA...")
-        subprocess.run(cmd_mstock_ka, cwd=workspace_root, check=False)
-    except Exception as e:
-        print(f"Error running pull_mstock_trades.py for Mstock_KA: {e}")
-        
-    # Run Zerodha trade sync
-    cmd_zerodha = [python_exe, "pull_zerodha_trades.py"]
-    if force:
-        cmd_zerodha.append("--force")
-    try:
-        print("Running pull_zerodha_trades.py...")
-        subprocess.run(cmd_zerodha, cwd=workspace_root, check=False)
-    except Exception as e:
-        print(f"Error running pull_zerodha_trades.py: {e}")
+        print(f"Error syncing current orders in run_trade_pullers: {e}")
 
 
 def run_holdings_pullers(force: bool = False):
@@ -88,6 +60,28 @@ def run_holdings_pullers(force: bool = False):
         subprocess.run([python_exe, "pull_zerodha_holdings.py"], cwd=workspace_root, check=False)
     except Exception as e:
         print(f"Error running pull_zerodha_holdings.py: {e}")
+
+    # Run Dhan holdings puller via auto-TOTP token generator
+    try:
+        from services.database import SessionLocal
+        from models.credentials import BrokerCredentials
+        from api.auth import decrypt_value
+        from automation.browser import run_dhan_scraper
+
+        db_dhan = SessionLocal()
+        try:
+            dhan_cred = db_dhan.query(BrokerCredentials).filter_by(broker_name="dhan").first()
+            if dhan_cred:
+                run_dhan_scraper(
+                    username=decrypt_value(dhan_cred.encrypted_username),
+                    password_decrypted=decrypt_value(dhan_cred.encrypted_password) if dhan_cred.encrypted_password else "",
+                    pin_decrypted=decrypt_value(dhan_cred.encrypted_pin) if dhan_cred.encrypted_pin else None,
+                    totp_key=decrypt_value(dhan_cred.encrypted_totp_key) if dhan_cred.encrypted_totp_key else None,
+                )
+        finally:
+            db_dhan.close()
+    except Exception as e:
+        print(f"Error syncing Dhan holdings in run_holdings_pullers: {e}")
 
 
 def safe_parse_datetime(val, dayfirst=False):
@@ -128,15 +122,24 @@ def safe_parse_datetime(val, dayfirst=False):
     raise ValueError(f"Could not parse datetime: {val}")
 
 
+SYMBOL_RENAME_MAP = {
+    "ICICIPRULI": "ICICILIFE",
+    "ICICIPRULI-EQ": "ICICILIFE-EQ",
+    "ICICIPRULI-BE": "ICICILIFE-EQ",
+}
+
 def normalize_script_name(name: str, segment: str = None, exchange: str = None) -> str:
     """
     Normalizes stock symbols by converting to uppercase, stripping spaces,
+    mapping renamed symbols (e.g. ICICIPRULI -> ICICILIFE),
     and appending '-EQ' for equity instruments if not already present.
     """
     if not name:
         return ""
     
     name = str(name).strip().upper()
+    if name in SYMBOL_RENAME_MAP:
+        name = SYMBOL_RENAME_MAP[name]
     
     # Check if segment or exchange indicates equity
     is_equity = False
@@ -154,14 +157,15 @@ def normalize_script_name(name: str, segment: str = None, exchange: str = None) 
 
     if is_equity:
         if name.endswith("-EQ"):
-            return name
+            res = name
         elif name.endswith("-BE"):
             # sometimes trade series is BE, normalize to -EQ for settlement matching
-            return name.replace("-BE", "-EQ")
+            res = name.replace("-BE", "-EQ")
         else:
-            return f"{name}-EQ"
+            res = f"{name}-EQ"
+        return SYMBOL_RENAME_MAP.get(res, res)
             
-    return name
+    return SYMBOL_RENAME_MAP.get(name, name)
 
 def clean_id_str(val) -> str:
     if pd.isna(val) or val is None:
@@ -692,9 +696,10 @@ def reconcile_broker_holdings_snapshots(db: Session) -> int:
             db.add(h)
             created_count += 1
 
-    # 2. Delete any holding in DB that is NOT present in official broker snapshots
+    # 2. Delete any holding in DB that is NOT present in official broker snapshots (only for brokers present in snapshots)
+    snapshot_brokers = {k[0] for k in snapshot_holdings.keys()}
     for key, db_h in db_holding_map.items():
-        if key not in snapshot_holdings:
+        if key[0] in snapshot_brokers and key not in snapshot_holdings:
             db.delete(db_h)
             deleted_count += 1
 

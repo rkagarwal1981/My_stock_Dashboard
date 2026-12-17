@@ -34,7 +34,12 @@ const OrderBook: React.FC<OrderBookProps> = ({ onViewStock }) => {
     fetchOrders();
     // Poll every 10 seconds to update LTPs and P&L dynamically
     const interval = setInterval(fetchOrders, 10000);
-    return () => clearInterval(interval);
+    const handleOrdersSynced = () => fetchOrders();
+    window.addEventListener('orders-synced', handleOrdersSynced);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('orders-synced', handleOrdersSynced);
+    };
   }, []);
 
   const fmt = (n: any) => {
@@ -264,7 +269,7 @@ const OrderBook: React.FC<OrderBookProps> = ({ onViewStock }) => {
     return { purchases, sales, netFlow, netFlowPct, totalPnl, buyOrdersCount, sellOrdersCount };
   }, [filteredOrders]);
 
-  const brokers = ['all', 'MStock', 'Mstock_KA', 'Zerodha'];
+  const brokers = ['all', 'MStock', 'Mstock_KA', 'Zerodha', 'Dhan'];
 
   if (loading) {
     return (

@@ -26,7 +26,7 @@ import CameraAltIcon from '@mui/icons-material/CameraAlt';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import {
-  ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip as RechartsTooltip, CartesianGrid, LabelList, Cell, ReferenceLine
+  ResponsiveContainer, BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip as RechartsTooltip, CartesianGrid, LabelList, Cell, ReferenceLine
 } from 'recharts';
 
 interface StockSummaryProps {
@@ -77,6 +77,8 @@ const StockSummary: React.FC<StockSummaryProps> = ({
   const [error, setError] = useState('');
 
   const [chartMode, setChartMode] = useState<'qty' | 'price'>('qty');
+  const [chartTab, setChartTab] = useState<0 | 1>(0); // 0 = Transaction Flow & Realized Profitability, 1 = Cumulative Holding Value Trend
+  const [cumChartMode, setCumChartMode] = useState<'invested' | 'market' | 'qty'>('invested');
 
   // Target setting state for this scrip
   const [scripTargets, setScripTargets] = useState<any[]>([]);
@@ -590,15 +592,60 @@ const StockSummary: React.FC<StockSummaryProps> = ({
       }
     });
 
-    return Object.values(dateMap)
-      .map(item => ({
+    const sortedAll = Object.values(dateMap)
+      .map(item => {
+        const buyPrice = item.buyQty > 0 ? (item.buyValue ?? 0) / item.buyQty : 0;
+        const sellPrice = item.sellQty > 0 ? (item.sellValue ?? 0) / item.sellQty : 0;
+        const totalDayQty = item.buyQty + item.sellQty;
+        const totalDayVal = (item.buyValue ?? 0) + (item.sellValue ?? 0);
+        const dayAvgPrice = totalDayQty > 0 ? totalDayVal / totalDayQty : 0;
+        return {
+          ...item,
+          buyPrice,
+          sellPrice,
+          dayAvgPrice,
+          holdingDays: item.holdingDaysCount > 0 ? (item.holdingDaysSum / item.holdingDaysCount) : null
+        };
+      })
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    // Walk full chronological history to compute LIFO open lots and cumulative holding value on each transaction day
+    const openLots: { qty: number; price: number }[] = [];
+    let lastKnownPrice = 0;
+
+    const withCumulative = sortedAll.map(item => {
+      if (item.dayAvgPrice > 0) {
+        lastKnownPrice = item.dayAvgPrice;
+      }
+      if (item.buyQty > 0) {
+        openLots.push({ qty: item.buyQty, price: item.buyPrice });
+      }
+      if (item.sellQty > 0) {
+        let remSell = item.sellQty;
+        while (remSell > 0 && openLots.length > 0) {
+          const top = openLots[openLots.length - 1];
+          const matched = Math.min(remSell, top.qty);
+          top.qty -= matched;
+          remSell -= matched;
+          if (top.qty <= 1e-6) {
+            openLots.pop();
+          }
+        }
+      }
+      const cumQty = Math.round(openLots.reduce((acc, l) => acc + l.qty, 0) * 100) / 100;
+      const cumInvestedValue = Math.round(openLots.reduce((acc, l) => acc + l.qty * l.price, 0));
+      const refPrice = item.dayAvgPrice > 0 ? item.dayAvgPrice : lastKnownPrice;
+      const cumMarketValue = Math.round(cumQty * refPrice);
+
+      return {
         ...item,
-        buyPrice: item.buyQty > 0 ? (item.buyValue ?? 0) / item.buyQty : 0,
-        sellPrice: item.sellQty > 0 ? (item.sellValue ?? 0) / item.sellQty : 0,
-        holdingDays: item.holdingDaysCount > 0 ? (item.holdingDaysSum / item.holdingDaysCount) : null
-      }))
-      .sort((a, b) => a.date.localeCompare(b.date))
-      .slice(-30);
+        cumQty,
+        cumInvestedValue,
+        cumMarketValue,
+      };
+    });
+
+    return withCumulative.slice(-30);
   }, [data]);
 
   // Dynamic Y-axis domain for price mode.
@@ -812,6 +859,113 @@ const StockSummary: React.FC<StockSummaryProps> = ({
     );
   };
 
+  const formatCompactINR = (val: number) => {
+    const absVal = Math.abs(val);
+    if (absVal >= 10000000) {
+      return `₹${(val / 10000000).toFixed(2)}Cr`;
+    }
+    if (absVal >= 100000) {
+      return `₹${(val / 100000).toFixed(2)}L`;
+    }
+    if (absVal >= 1000) {
+      return `₹${(val / 1000).toFixed(1)}K`;
+    }
+    return `₹${Math.round(val).toLocaleString('en-IN')}`;
+  };
+
+  const renderCumulativeLabel = (props: any) => {
+    const { x, y, value, index } = props;
+    if (value == null) return null;
+    const isTarget = Boolean(highlightDateStr && chartData[index]?.date === highlightDateStr);
+    const labelText = cumChartMode === 'qty'
+      ? `${value}`
+      : formatCompactINR(Number(value));
+    return (
+      <g>
+        {isTarget && (
+          <text
+            x={x}
+            y={y - 26}
+            fill="#eab308"
+            fontSize={14}
+            fontWeight={700}
+            textAnchor="middle"
+          >
+            🎯
+          </text>
+        )}
+        <text
+          x={x}
+          y={y - 10}
+          fill={isTarget ? '#eab308' : '#e2e8f0'}
+          fontSize={12.5}
+          fontWeight={isTarget ? 700 : 600}
+          textAnchor="middle"
+        >
+          {labelText}
+        </text>
+      </g>
+    );
+  };
+
+  const renderCumulativeDot = (props: any) => {
+    const { cx, cy, payload } = props;
+    if (cx == null || cy == null || !payload) return null;
+    const isTarget = Boolean(highlightDateStr && payload.date === highlightDateStr);
+    const isNetSell = payload.sellQty > payload.buyQty;
+    const dotColor = isTarget ? '#eab308' : isNetSell ? '#ef4444' : '#10b981';
+    return (
+      <circle
+        key={`cum-dot-${payload.date}`}
+        cx={cx}
+        cy={cy}
+        r={isTarget ? 6 : 4.5}
+        fill={dotColor}
+        stroke="#0f172a"
+        strokeWidth={1.5}
+      />
+    );
+  };
+
+  const CumulativeTooltip = ({ active, payload }: any) => {
+    if (active && payload && payload.length) {
+      const item = payload[0].payload;
+      return (
+        <Box sx={{
+          background: '#161824',
+          border: '1px solid #2a2e43',
+          borderRadius: 2,
+          p: 1.5,
+          boxShadow: '0 4px 20px rgba(0,0,0,0.5)'
+        }}>
+          <Typography variant="body2" sx={{ fontWeight: 700, mb: 0.75, color: '#cbd5e1' }}>
+            {fmtDate(item.date)}
+          </Typography>
+          <Typography variant="body2" sx={{ color: '#38bdf8', fontWeight: 700 }}>
+            Holding Value (Invested): {fmt(item.cumInvestedValue)}
+          </Typography>
+          <Typography variant="body2" sx={{ color: '#a78bfa', fontWeight: 600 }}>
+            Holding Value (at Tx Price): {fmt(item.cumMarketValue)}
+          </Typography>
+          <Typography variant="body2" sx={{ color: '#f8fafc', fontWeight: 600, mb: 0.5 }}>
+            Cumulative Shares Held: {item.cumQty}
+          </Typography>
+          {item.buyQty > 0 && (
+            <Typography variant="body2" sx={{ color: '#10b981', fontWeight: 600, fontSize: 12 }}>
+              + Bought: {item.buyQty} shares {item.buyPrice > 0 ? `@ ${fmt(Math.round(item.buyPrice))} (${fmt(Math.round(item.buyValue || 0))})` : ''}
+            </Typography>
+          )}
+          {item.sellQty > 0 && (
+            <Typography variant="body2" sx={{ color: '#ef4444', fontWeight: 600, fontSize: 12 }}>
+              - Sold: {item.sellQty} shares {item.sellPrice > 0 ? `@ ${fmt(Math.round(item.sellPrice))} (${fmt(Math.round(item.sellValue || 0))})` : ''}
+            </Typography>
+          )}
+        </Box>
+      );
+    }
+    return null;
+  };
+
   const CustomTooltip = ({ active, payload }: any) => {
     if (active && payload && payload.length) {
       const item = payload[0].payload;
@@ -929,41 +1083,53 @@ const StockSummary: React.FC<StockSummaryProps> = ({
       </Box>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>Stock Summary & Settlement History</Typography>
 
-      {/* Summary Cards */}
-      <Grid container spacing={2} sx={{ mb: 3 }}>
+      {/* Summary Cards (2 Lines: 7 on Line 1, 6 on Line 2) */}
+      <Grid container spacing={1.5} sx={{ mb: 2.5 }}>
         {[
-          { label: 'Current Qty', val: data.current_quantity, color: '#2962ff', highlight: false },
-          { label: 'Avg Buy Price', val: fmt(data.avg_price), color: '#94a3b8', highlight: false },
-          { label: 'LTP', val: fmt(data.ltp), color: '#06b6d4', highlight: false },
-          { label: 'Market Value', val: fmt(data.current_value), color: '#8b5cf6', highlight: true },
-          { label: 'Unrealized P&L', val: `${data.unrealized_pnl >= 0 ? '+' : ''}${fmt(data.unrealized_pnl)}`, color: data.unrealized_pnl >= 0 ? '#10b981' : '#ef4444', highlight: false },
-          { label: 'Return %', val: `${unrealizedPct >= 0 ? '+' : ''}${unrealizedPct.toFixed(2)}%`, color: unrealizedPct >= 0 ? '#10b981' : '#ef4444', highlight: false },
-          { label: 'Realized Profit', val: fmt(data.realized_profit), color: '#10b981', highlight: true },
-          { label: 'Realized Loss', val: `-${fmt(data.realized_loss)}`, color: '#ef4444', highlight: false },
-          { label: 'Total Return %', val: `${totalReturnPct >= 0 ? '+' : ''}${totalReturnPct.toFixed(2)}%`, color: totalReturnPct >= 0 ? '#10b981' : '#ef4444', highlight: true },
-          { label: 'Avg. Holding Days', val: avgHoldingDays != null ? `${avgHoldingDays}d` : '—', color: '#f59e0b', highlight: false },
-          { label: 'Current PE', val: data.current_pe != null ? Number(data.current_pe).toFixed(2) : '—', color: '#f59e0b', highlight: false },
-          { label: '3Y Avg PE', val: data.avg_pe_3y != null ? Number(data.avg_pe_3y).toFixed(2) : '—', color: '#ec4899', highlight: false },
+          { label: 'Current Qty', val: data.current_quantity, color: '#2962ff', highlight: false, mdSize: 12 / 7 },
+          { label: 'Avg Buy Price', val: fmt(data.avg_price), color: '#94a3b8', highlight: false, mdSize: 12 / 7 },
+          { label: 'LTP', val: fmt(data.ltp), color: '#06b6d4', highlight: false, mdSize: 12 / 7 },
+          {
+            label: 'LTP % Change',
+            val: `${Number(data.change_in_ltp_pct ?? 0) >= 0 ? '+' : ''}${Number(data.change_in_ltp_pct ?? 0).toFixed(2)}%`,
+            color: Number(data.change_in_ltp_pct ?? 0) >= 0 ? '#10b981' : '#ef4444',
+            highlight: false,
+            mdSize: 12 / 7
+          },
+          { label: 'Market Value', val: fmt(data.current_value), color: '#8b5cf6', highlight: true, mdSize: 12 / 7 },
+          { label: 'Unrealized P&L', val: `${data.unrealized_pnl >= 0 ? '+' : ''}${fmt(data.unrealized_pnl)}`, color: data.unrealized_pnl >= 0 ? '#10b981' : '#ef4444', highlight: false, mdSize: 12 / 7 },
+          { label: 'Return %', val: `${unrealizedPct >= 0 ? '+' : ''}${unrealizedPct.toFixed(2)}%`, color: unrealizedPct >= 0 ? '#10b981' : '#ef4444', highlight: false, mdSize: 12 / 7 },
+          { label: 'Realized Profit', val: fmt(data.realized_profit), color: '#10b981', highlight: true, mdSize: 2 },
+          { label: 'Realized Loss', val: `-${fmt(data.realized_loss)}`, color: '#ef4444', highlight: false, mdSize: 2 },
+          { label: 'Total Return %', val: `${totalReturnPct >= 0 ? '+' : ''}${totalReturnPct.toFixed(2)}%`, color: totalReturnPct >= 0 ? '#10b981' : '#ef4444', highlight: true, mdSize: 2 },
+          { label: 'Avg. Holding Days', val: avgHoldingDays != null ? `${avgHoldingDays}d` : '—', color: '#f59e0b', highlight: false, mdSize: 2 },
+          { label: 'Current PE', val: data.current_pe != null ? Number(data.current_pe).toFixed(2) : '—', color: '#f59e0b', highlight: false, mdSize: 2 },
+          { label: '3Y Avg PE', val: data.avg_pe_3y != null ? Number(data.avg_pe_3y).toFixed(2) : '—', color: '#ec4899', highlight: false, mdSize: 2 },
         ].map(c => (
-          <Grid size={{ xs: 6, sm: 4, md: 3 }} key={c.label}>
+          <Grid size={{ xs: 6, sm: 4, md: c.mdSize }} key={c.label}>
             <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2 }}>
-              <CardContent sx={{ p: 2 }}>
+              <CardContent sx={{ p: 1.5, '&:last-child': { pb: 1.5 } }}>
                 <Typography
                   variant="caption"
                   sx={{
                     textTransform: 'uppercase',
-                    letterSpacing: 0.8,
-                    fontSize: 10,
+                    letterSpacing: 0.7,
+                    fontSize: 9.5,
                     display: 'block',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
                     color: c.highlight ? '#eab308' : 'text.secondary',
                   }}
                 >
                   {c.highlight && (
-                    <span style={{ fontSize: '130%', lineHeight: 1, marginRight: 3 }}>💡</span>
+                    <span style={{ fontSize: '125%', lineHeight: 1, marginRight: 3 }}>💡</span>
                   )}
                   {c.label}
                 </Typography>
-                <Typography variant="h6" sx={{ fontWeight: 700, color: c.color }}>{c.val}</Typography>
+                <Typography variant="subtitle1" sx={{ fontWeight: 700, fontSize: '1.1rem', color: c.color, lineHeight: 1.35 }}>
+                  {c.val}
+                </Typography>
               </CardContent>
             </Card>
           </Grid>
@@ -974,86 +1140,212 @@ const StockSummary: React.FC<StockSummaryProps> = ({
       {chartData.length > 0 && (
         <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2, mb: 3 }}>
           <CardContent sx={{ p: 3 }}>
-            <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, flexWrap: 'wrap', gap: 2 }}>
-              <Typography variant="h6" sx={{ fontWeight: 600 }}>
-                Transaction Flow & Realized Profitability
-              </Typography>
-              <RadioGroup
-                row
-                value={chartMode}
-                onChange={(e) => setChartMode(e.target.value as 'qty' | 'price')}
-                sx={{ color: 'text.secondary' }}
+            <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, flexWrap: 'wrap', gap: 2, borderBottom: '1px solid #2a2e43', pb: 1 }}>
+              <Tabs
+                value={chartTab}
+                onChange={(_, v) => setChartTab(v)}
+                sx={{
+                  minHeight: 40,
+                  '& .MuiTabs-indicator': { backgroundColor: '#2962ff', height: 2.5, borderRadius: 2 },
+                }}
               >
-                <FormControlLabel
-                  value="qty"
-                  control={<Radio size="small" sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#2962ff' } }} />}
-                  label={<Typography variant="body2" sx={{ fontWeight: 500 }}>Quantity</Typography>}
+                <Tab
+                  label="Transaction Flow & Realized Profitability"
+                  sx={{
+                    minHeight: 40,
+                    textTransform: 'none',
+                    fontWeight: 600,
+                    fontSize: 15,
+                    color: chartTab === 0 ? '#f8fafc' : '#64748b',
+                    '&.Mui-selected': { color: '#f8fafc' },
+                    px: 1.5,
+                  }}
                 />
-                <FormControlLabel
-                  value="price"
-                  control={<Radio size="small" sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#2962ff' } }} />}
-                  label={<Typography variant="body2" sx={{ fontWeight: 500 }}>Price</Typography>}
+                <Tab
+                  label="Cumulative Holding Value Trend"
+                  sx={{
+                    minHeight: 40,
+                    textTransform: 'none',
+                    fontWeight: 600,
+                    fontSize: 15,
+                    color: chartTab === 1 ? '#f8fafc' : '#64748b',
+                    '&.Mui-selected': { color: '#f8fafc' },
+                    px: 1.5,
+                  }}
                 />
-              </RadioGroup>
+              </Tabs>
+
+              {chartTab === 0 ? (
+                <RadioGroup
+                  row
+                  value={chartMode}
+                  onChange={(e) => setChartMode(e.target.value as 'qty' | 'price')}
+                  sx={{ color: 'text.secondary' }}
+                >
+                  <FormControlLabel
+                    value="qty"
+                    control={<Radio size="small" sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#2962ff' } }} />}
+                    label={<Typography variant="body2" sx={{ fontWeight: 500 }}>Quantity</Typography>}
+                  />
+                  <FormControlLabel
+                    value="price"
+                    control={<Radio size="small" sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#2962ff' } }} />}
+                    label={<Typography variant="body2" sx={{ fontWeight: 500 }}>Price</Typography>}
+                  />
+                </RadioGroup>
+              ) : (
+                <RadioGroup
+                  row
+                  value={cumChartMode}
+                  onChange={(e) => setCumChartMode(e.target.value as 'invested' | 'market' | 'qty')}
+                  sx={{ color: 'text.secondary' }}
+                >
+                  <FormControlLabel
+                    value="invested"
+                    control={<Radio size="small" sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#38bdf8' } }} />}
+                    label={<Typography variant="body2" sx={{ fontWeight: 500 }}>Holding Value (Invested)</Typography>}
+                  />
+                  <FormControlLabel
+                    value="market"
+                    control={<Radio size="small" sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#a78bfa' } }} />}
+                    label={<Typography variant="body2" sx={{ fontWeight: 500 }}>Value at Tx Price</Typography>}
+                  />
+                  <FormControlLabel
+                    value="qty"
+                    control={<Radio size="small" sx={{ color: 'rgba(255,255,255,0.3)', '&.Mui-checked': { color: '#10b981' } }} />}
+                    label={<Typography variant="body2" sx={{ fontWeight: 500 }}>Quantity</Typography>}
+                  />
+                </RadioGroup>
+              )}
             </Box>
-            <ResponsiveContainer width="100%" height={320}>
-              <BarChart data={chartData} margin={{ top: 36, right: 20, left: 10, bottom: 20 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#2a2e43" />
-                <XAxis
-                  dataKey="date"
-                  tickFormatter={v => {
-                    const parts = v.split('-');
-                    return parts.length === 3 ? `${parts[2]}/${parts[1]}` : v;
-                  }}
-                  tick={{ fill: '#94a3b8', fontSize: 11 }}
-                />
-                <YAxis
-                  domain={chartMode === 'price' ? priceYDomain : [0, 'auto']}
-                  label={{
-                    value: chartMode === 'qty' ? 'Shares (Qty)' : 'Price (₹)',
-                    angle: -90,
-                    position: 'insideLeft',
-                    offset: 0,
-                    style: { fill: '#94a3b8', fontSize: 12 }
-                  }}
-                  tick={{ fill: '#94a3b8', fontSize: 11 }}
-                  tickFormatter={chartMode === 'price' ? (v) => `₹${Math.round(v).toLocaleString('en-IN')}` : undefined}
-                  width={70}
-                />
-                <RechartsTooltip content={<CustomTooltip />} cursor={{ fill: 'transparent' }} />
-                {chartMode === 'qty' ? (
-                  <>
-                    <Bar dataKey="buyQty" name="Bought Qty" fill="#10b981" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
-                      {chartData.map((entry, idx) => (
-                        <Cell
-                          key={`buy-qty-${idx}`}
-                          fill={highlightDateStr && entry.date === highlightDateStr ? '#eab308' : '#10b981'}
-                        />
-                      ))}
-                      <LabelList dataKey="buyQty" content={renderBuyLabel} />
-                    </Bar>
-                    <Bar dataKey="sellQty" name="Sold Qty" fill="#ef4444" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
-                      <LabelList dataKey="sellQty" content={renderSellLabel} />
-                    </Bar>
-                  </>
-                ) : (
-                  <>
-                    <Bar dataKey="buyPrice" name="Bought Price" fill="#10b981" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
-                      {chartData.map((entry, idx) => (
-                        <Cell
-                          key={`buy-price-${idx}`}
-                          fill={highlightDateStr && entry.date === highlightDateStr ? '#eab308' : '#10b981'}
-                        />
-                      ))}
-                      <LabelList dataKey="buyPrice" content={renderBuyPriceLabel} />
-                    </Bar>
-                    <Bar dataKey="sellPrice" name="Sold Price" fill="#ef4444" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
-                      <LabelList dataKey="sellPrice" content={renderSellPriceLabel} />
-                    </Bar>
-                  </>
-                )}
-              </BarChart>
-            </ResponsiveContainer>
+
+            {chartTab === 0 ? (
+              <ResponsiveContainer width="100%" height={320}>
+                <BarChart data={chartData} margin={{ top: 36, right: 20, left: 10, bottom: 20 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#2a2e43" />
+                  <XAxis
+                    dataKey="date"
+                    tickFormatter={v => {
+                      const parts = v.split('-');
+                      return parts.length === 3 ? `${parts[2]}/${parts[1]}` : v;
+                    }}
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                  />
+                  <YAxis
+                    domain={chartMode === 'price' ? priceYDomain : [0, 'auto']}
+                    label={{
+                      value: chartMode === 'qty' ? 'Shares (Qty)' : 'Price (₹)',
+                      angle: -90,
+                      position: 'insideLeft',
+                      offset: 0,
+                      style: { fill: '#94a3b8', fontSize: 12 }
+                    }}
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                    tickFormatter={chartMode === 'price' ? (v) => `₹${Math.round(v).toLocaleString('en-IN')}` : undefined}
+                    width={70}
+                  />
+                  <RechartsTooltip content={<CustomTooltip />} cursor={{ fill: 'transparent' }} />
+                  {chartMode === 'qty' ? (
+                    <>
+                      <Bar dataKey="buyQty" name="Bought Qty" fill="#10b981" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
+                        {chartData.map((entry, idx) => (
+                          <Cell
+                            key={`buy-qty-${idx}`}
+                            fill={highlightDateStr && entry.date === highlightDateStr ? '#eab308' : '#10b981'}
+                          />
+                        ))}
+                        <LabelList dataKey="buyQty" content={renderBuyLabel} />
+                      </Bar>
+                      <Bar dataKey="sellQty" name="Sold Qty" fill="#ef4444" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
+                        <LabelList dataKey="sellQty" content={renderSellLabel} />
+                      </Bar>
+                    </>
+                  ) : (
+                    <>
+                      <Bar dataKey="buyPrice" name="Bought Price" fill="#10b981" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
+                        {chartData.map((entry, idx) => (
+                          <Cell
+                            key={`buy-price-${idx}`}
+                            fill={highlightDateStr && entry.date === highlightDateStr ? '#eab308' : '#10b981'}
+                          />
+                        ))}
+                        <LabelList dataKey="buyPrice" content={renderBuyPriceLabel} />
+                      </Bar>
+                      <Bar dataKey="sellPrice" name="Sold Price" fill="#ef4444" radius={[4, 4, 0, 0]} barSize={20} isAnimationActive={false}>
+                        <LabelList dataKey="sellPrice" content={renderSellPriceLabel} />
+                      </Bar>
+                    </>
+                  )}
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <ResponsiveContainer width="100%" height={320}>
+                <LineChart data={chartData} margin={{ top: 36, right: 28, left: 16, bottom: 20 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#2a2e43" />
+                  <XAxis
+                    dataKey="date"
+                    tickFormatter={v => {
+                      const parts = v.split('-');
+                      return parts.length === 3 ? `${parts[2]}/${parts[1]}` : v;
+                    }}
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                  />
+                  <YAxis
+                    domain={[0, 'auto']}
+                    label={{
+                      value: cumChartMode === 'qty' ? 'Cumulative Shares (Qty)' : 'Holding Value (₹)',
+                      angle: -90,
+                      position: 'insideLeft',
+                      offset: -4,
+                      style: { fill: '#94a3b8', fontSize: 12 }
+                    }}
+                    tick={{ fill: '#94a3b8', fontSize: 11 }}
+                    tickFormatter={cumChartMode === 'qty' ? undefined : (v) => formatCompactINR(Number(v))}
+                    width={78}
+                  />
+                  <RechartsTooltip content={<CumulativeTooltip />} />
+                  <Line
+                    type="monotone"
+                    dataKey={
+                      cumChartMode === 'invested'
+                        ? 'cumInvestedValue'
+                        : cumChartMode === 'market'
+                        ? 'cumMarketValue'
+                        : 'cumQty'
+                    }
+                    name={
+                      cumChartMode === 'invested'
+                        ? 'Holding Value (Invested)'
+                        : cumChartMode === 'market'
+                        ? 'Holding Value (at Tx Price)'
+                        : 'Cumulative Qty'
+                    }
+                    stroke={
+                      cumChartMode === 'invested'
+                        ? '#38bdf8'
+                        : cumChartMode === 'market'
+                        ? '#a78bfa'
+                        : '#10b981'
+                    }
+                    strokeWidth={2.5}
+                    dot={renderCumulativeDot}
+                    activeDot={{ r: 7, stroke: '#fff', strokeWidth: 2 }}
+                    isAnimationActive={false}
+                  >
+                    <LabelList
+                      dataKey={
+                        cumChartMode === 'invested'
+                          ? 'cumInvestedValue'
+                          : cumChartMode === 'market'
+                          ? 'cumMarketValue'
+                          : 'cumQty'
+                      }
+                      content={renderCumulativeLabel}
+                    />
+                  </Line>
+                </LineChart>
+              </ResponsiveContainer>
+            )}
           </CardContent>
         </Card>
       )}

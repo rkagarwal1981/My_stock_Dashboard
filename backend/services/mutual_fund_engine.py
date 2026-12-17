@@ -32,6 +32,8 @@ FUND_CODE_TO_FULL_NAME = {
 # Configurable stock name manual mapping
 MANUAL_STOCK_MAP = {
     # e.g., "MF Stock Name": "Holdings Script Symbol" (without -EQ or with -EQ)
+    "ICICIPRULI": "ICICILIFE",
+    "ICICILIFE": "ICICIPRULI",
 }
 
 # Configurable tolerance for 5-month "Stable" trend classification

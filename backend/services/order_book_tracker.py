@@ -35,15 +35,15 @@ TOKEN_CACHE_PATH = os.path.join(TOKEN_CACHE_DIR, "zerodha_access_token.json")
 def is_market_hours() -> bool:
     """
     Returns True if current local time is a weekday (Mon-Fri) 
-    and lies between 10:00 AM and 3:00 PM.
+    and lies between 09:15 AM and 03:45 PM.
     """
     now = datetime.now()
     # Check weekday (0-4: Monday-Friday, 5-6: Saturday-Sunday)
     if now.weekday() >= 5:
         return False
         
-    start_time = dt_time(10, 0, 0)
-    end_time = dt_time(15, 0, 0)
+    start_time = dt_time(9, 15, 0)
+    end_time = dt_time(15, 45, 0)
     current_time = now.time()
     return start_time <= current_time <= end_time
 
@@ -366,6 +366,81 @@ def fetch_mstock_orders(broker: str = "MStock") -> List[dict]:
         print(f"[Order Tracker] Error fetching {broker} orders from trade book: {e}")
     return orders
 
+
+def fetch_dhan_orders() -> List[dict]:
+    """
+    Fetches today's executed equity orders from Dhan API (/v2/trades).
+    """
+    orders = []
+    db = SessionLocal()
+    try:
+        import requests
+        from models.credentials import BrokerCredentials
+        from api.auth import decrypt_value
+        from automation.browser import generate_dhan_access_token
+
+        cred = db.query(BrokerCredentials).filter_by(broker_name="dhan").first()
+        if not cred:
+            return orders
+
+        token = generate_dhan_access_token(
+            client_id=decrypt_value(cred.encrypted_username),
+            pin=decrypt_value(cred.encrypted_pin) if cred.encrypted_pin else None,
+            totp_key=decrypt_value(cred.encrypted_totp_key) if cred.encrypted_totp_key else None,
+            existing_token=decrypt_value(cred.encrypted_password) if cred.encrypted_password else "",
+        )
+        if not token:
+            return orders
+
+        resp = requests.get(
+            "https://api.dhan.co/v2/trades",
+            headers={"access-token": token, "Accept": "application/json"},
+            timeout=12,
+        )
+        if resp.status_code != 200 or not isinstance(resp.json(), list):
+            return orders
+
+        for t in resp.json():
+            seg = str(t.get("exchangeSegment") or "").upper()
+            symbol = str(t.get("tradingSymbol") or t.get("customSymbol") or "").strip()
+            if not symbol or is_fo_trade(symbol, segment=seg, exchange=seg):
+                continue
+
+            qty = float(t.get("tradedQuantity") or 0.0)
+            price = float(t.get("tradedPrice") or 0.0)
+            if qty <= 0:
+                continue
+
+            exch = "BSE" if "BSE" in seg else "NSE"
+            script = normalize_script_name(symbol, exchange=exch)
+            buy_sell = str(t.get("transactionType") or "BUY").strip().upper()
+            order_id = str(t.get("exchangeTradeId") or t.get("orderId") or "")
+            time_str = str(t.get("exchangeTime") or t.get("updateTime") or t.get("createTime") or "")
+            exec_time = datetime.now()
+            if time_str and time_str != "NA":
+                for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"]:
+                    try:
+                        exec_time = datetime.strptime(time_str[:19], fmt)
+                        break
+                    except ValueError:
+                        continue
+
+            orders.append({
+                "broker": "Dhan",
+                "script": script,
+                "buy_sell": buy_sell,
+                "quantity": qty,
+                "price": price,
+                "amount": qty * price,
+                "order_id": order_id,
+                "execution_time": exec_time,
+            })
+    except Exception as e:
+        print(f"[Order Tracker] Error fetching Dhan orders: {e}")
+    finally:
+        db.close()
+    return orders
+
 def sync_executed_orders(force: bool = False) -> int:
     """
     Runs a single sync cycle to fetch executed orders for today.
@@ -417,20 +492,32 @@ def sync_executed_orders(force: bool = False) -> int:
             all_orders.extend(zerodha_orders)
             print(f"[Order Tracker] Fetched {len(zerodha_orders)} Zerodha orders.")
 
-        if not all_orders:
-            print("[Order Tracker] No executed orders found for today.")
-            return 0
+        # Dhan
+        dhan_orders = fetch_dhan_orders()
+        all_orders.extend(dhan_orders)
+        print(f"[Order Tracker] Fetched {len(dhan_orders)} Dhan orders.")
 
         # 2. Batch fetch live prices from Yahoo Finance
-        scrips = list(set(o["script"] for o in all_orders))
+        scrips = list(set(o["script"] for o in all_orders)) if all_orders else []
         live_prices = {}
-        try:
-            live_prices = fetch_live_prices(scrips)
-        except Exception as ep:
-            print(f"[Order Tracker] Failed to fetch live prices: {ep}")
+        if scrips:
+            try:
+                live_prices = fetch_live_prices(scrips)
+            except Exception as ep:
+                print(f"[Order Tracker] Failed to fetch live prices: {ep}")
 
-        # 3. Write/Update orders in database
-        for o in all_orders:
+        # 3. Write/Update orders in database (and also sync today's orders into Transaction table)
+        from models.transaction import Transaction
+        seen_order_ids = set()
+        for idx, o in enumerate(all_orders):
+            raw_oid = str(o.get("order_id") or "").strip()
+            if not raw_oid:
+                raw_oid = f"{o['broker']}_{o['script']}_{o['buy_sell']}_{idx}"
+            if raw_oid in seen_order_ids:
+                raw_oid = f"{raw_oid}_{idx}"
+            seen_order_ids.add(raw_oid)
+            o["order_id"] = raw_oid
+
             # Check if this order_id is already registered
             exists = db.query(ExecutedOrder).filter_by(order_id=o["order_id"]).first()
             
@@ -440,8 +527,6 @@ def sync_executed_orders(force: bool = False) -> int:
                 ltp = live_prices[o["script"]]["price"]
 
             # Calculate P&L
-            # Buy P&L: (LTP - Entry Price) * Qty
-            # Sell P&L: (Entry Price - LTP) * Qty (representing cash realization or short)
             if o["buy_sell"] == "BUY":
                 pnl = (ltp - o["price"]) * o["quantity"]
                 pnl_pct = ((ltp - o["price"]) / o["price"] * 100) if o["price"] > 0 else 0.0
@@ -470,6 +555,31 @@ def sync_executed_orders(force: bool = False) -> int:
                     execution_time=o["execution_time"]
                 )
                 db.add(new_ord)
+                count += 1
+
+            # Also ensure today's executed order is recorded in Transaction table
+            tx_exists = db.query(Transaction).filter(
+                Transaction.broker == o["broker"],
+                Transaction.order_number == str(o["order_id"]),
+            ).first()
+            if not tx_exists and o["order_id"]:
+                db.add(
+                    Transaction(
+                        transaction_date=o["execution_time"],
+                        broker=o["broker"],
+                        script=o["script"],
+                        buy_sell=o["buy_sell"],
+                        quantity=o["quantity"],
+                        price=o["price"],
+                        charges=0.0,
+                        net_amount=o["amount"],
+                        exchange="NSE",
+                        order_number=str(o["order_id"]),
+                        trade_id=str(o["order_id"]),
+                    )
+                )
+
+        db.commit()
         # 4. Fallback: Pull today's transactions from the transactions table
         # to ensure that files imported manually/scraped (e.g. for Mstock_KA) appear in the Order Book.
         from models.transaction import Transaction
@@ -489,7 +599,10 @@ def sync_executed_orders(force: bool = False) -> int:
                 print(f"[Order Tracker] Failed to fetch live prices for today's transactions: {ep}")
                 
         for tx in today_txs:
-            order_id = tx.trade_id or tx.order_number or f"TX_{tx.id}"
+            order_id = str(tx.trade_id or tx.order_number or f"TX_{tx.id}").strip()
+            if order_id in seen_order_ids:
+                continue
+            seen_order_ids.add(order_id)
             
             # Check if this order_id is already registered
             exists = db.query(ExecutedOrder).filter_by(order_id=str(order_id)).first()

@@ -860,6 +860,272 @@ def _get_contract_ltp_5min(sym: str) -> Optional[float]:
     return cached_entry[0] if cached_entry else None
 
 
+def compute_fo_contract_lifo_settlement(contract_txs: List[dict]) -> Tuple[List[dict], dict]:
+    """
+    Computes bidirectional LIFO (Last-In, First-Out) settlement for a single Nifty F&O contract.
+    Supports:
+      - LONG-first trades (BUY to open, later SELL to close)
+      - SHORT-first trades (SELL to open, later BUY to close)
+      - Position reversals (e.g. closing an open short and flipping long in the same day)
+      - Same-day intraday open + close (ordered by earliest execution timestamp of each daily side)
+
+    Transactions are grouped by (trade_date, buy_sell) using quantity-weighted average price,
+    consistent with the equity LIFO engine.
+    Returns (settled_rows, lifo_summary).
+    """
+    if not contract_txs:
+        return [], {
+            "settled_count": 0,
+            "total_matched_qty": 0,
+            "total_matched_lots": 0.0,
+            "total_realized_pnl": 0.0,
+            "total_entry_value": 0.0,
+            "weighted_return_pct": 0.0,
+            "avg_holding_days": None,
+            "fully_settled_count": 0,
+            "partially_settled_count": 0,
+            "unsettled_qty": 0,
+            "unsettled_lots": 0.0,
+            "unsettled_side": None,
+            "close_dates": [],
+        }
+
+    # 1. Consolidate fills by (trade_date, buy_sell), tracking earliest execution_time for same-day ordering
+    grouped: Dict[Tuple[str, str], dict] = {}
+    for t in contract_txs:
+        d_str = str(t.get("trade_date") or "")[:10]
+        bs = str(t.get("buy_sell") or "").strip().upper()
+        if not d_str or bs not in ("BUY", "SELL"):
+            continue
+        qty = float(t.get("quantity") or 0.0)
+        price = float(t.get("price") or 0.0)
+        if qty <= 0:
+            continue
+        exec_ts = str(t.get("execution_time") or d_str)
+
+        key = (d_str, bs)
+        if key not in grouped:
+            grouped[key] = {
+                "date": d_str,
+                "buy_sell": bs,
+                "quantity": 0.0,
+                "total_val": 0.0,
+                "first_exec": exec_ts,
+                "fills": 0,
+            }
+        g = grouped[key]
+        g["quantity"] += qty
+        g["total_val"] += qty * price
+        g["fills"] += 1
+        if exec_ts < g["first_exec"]:
+            g["first_exec"] = exec_ts
+
+    # Build chronological list of daily side-buckets
+    daily_entries = []
+    for g in grouped.values():
+        qty = g["quantity"]
+        avg_price = g["total_val"] / qty if qty > 0 else 0.0
+        try:
+            dt_obj = date.fromisoformat(g["date"])
+        except Exception:
+            dt_obj = date.today()
+        daily_entries.append({
+            "date": g["date"],
+            "date_obj": dt_obj,
+            "buy_sell": g["buy_sell"],
+            "quantity": qty,
+            "price": avg_price,
+            "first_exec": g["first_exec"],
+            "remaining_qty": qty,
+            "matched_qty": 0.0,
+        })
+
+    daily_entries.sort(key=lambda x: (x["date"], x["first_exec"], x["buy_sell"]))
+
+    # 2. Bidirectional LIFO matching stacks
+    open_longs: List[dict] = []   # Stack of open BUY buckets
+    open_shorts: List[dict] = []  # Stack of open SELL buckets
+    raw_matches: List[dict] = []
+
+    EPS = 1e-6
+
+    for entry in daily_entries:
+        if entry["buy_sell"] == "BUY":
+            # First close any open SHORT lots in LIFO order (most recent SELL first)
+            while entry["remaining_qty"] > EPS and open_shorts:
+                open_short = open_shorts[-1]
+                match_qty = min(entry["remaining_qty"], open_short["remaining_qty"])
+                entry["remaining_qty"] -= match_qty
+                open_short["remaining_qty"] -= match_qty
+                entry["matched_qty"] += match_qty
+                open_short["matched_qty"] += match_qty
+
+                raw_matches.append({
+                    "position_type": "SHORT",
+                    "open_ref": open_short,
+                    "close_ref": entry,
+                    "open_date": open_short["date"],
+                    "close_date": entry["date"],
+                    "buy_date": entry["date"],
+                    "sell_date": open_short["date"],
+                    "buy_price": entry["price"],
+                    "sell_price": open_short["price"],
+                    "entry_price": open_short["price"],
+                    "matched_qty": match_qty,
+                    "holding_days": max((entry["date_obj"] - open_short["date_obj"]).days, 0),
+                })
+
+                if open_short["remaining_qty"] <= EPS:
+                    open_shorts.pop()
+
+            # Any leftover BUY opens a new LONG position
+            if entry["remaining_qty"] > EPS:
+                open_longs.append(entry)
+
+        elif entry["buy_sell"] == "SELL":
+            # First close any open LONG lots in LIFO order (most recent BUY first)
+            while entry["remaining_qty"] > EPS and open_longs:
+                open_long = open_longs[-1]
+                match_qty = min(entry["remaining_qty"], open_long["remaining_qty"])
+                entry["remaining_qty"] -= match_qty
+                open_long["remaining_qty"] -= match_qty
+                entry["matched_qty"] += match_qty
+                open_long["matched_qty"] += match_qty
+
+                raw_matches.append({
+                    "position_type": "LONG",
+                    "open_ref": open_long,
+                    "close_ref": entry,
+                    "open_date": open_long["date"],
+                    "close_date": entry["date"],
+                    "buy_date": open_long["date"],
+                    "sell_date": entry["date"],
+                    "buy_price": open_long["price"],
+                    "sell_price": entry["price"],
+                    "entry_price": open_long["price"],
+                    "matched_qty": match_qty,
+                    "holding_days": max((entry["date_obj"] - open_long["date_obj"]).days, 0),
+                })
+
+                if open_long["remaining_qty"] <= EPS:
+                    open_longs.pop()
+
+            # Any leftover SELL opens a new SHORT position
+            if entry["remaining_qty"] > EPS:
+                open_shorts.append(entry)
+
+    # 3. Format settled rows & compute summary metrics
+    settled_rows = []
+    total_matched_qty = 0.0
+    total_realized_pnl = 0.0
+    total_entry_value = 0.0
+    total_holding_days = 0
+    fully_settled_count = 0
+    partially_settled_count = 0
+    close_date_stats: Dict[str, dict] = {}
+
+    for m in raw_matches:
+        open_fully = m["open_ref"]["remaining_qty"] <= EPS
+        close_fully = m["close_ref"]["remaining_qty"] <= EPS
+        status = "Fully Settled" if (open_fully and close_fully) else "Partially Settled"
+        if status == "Fully Settled":
+            fully_settled_count += 1
+        else:
+            partially_settled_count += 1
+
+        mq = m["matched_qty"]
+        buy_p = m["buy_price"]
+        sell_p = m["sell_price"]
+        entry_p = m["entry_price"]
+        pnl = (sell_p - buy_p) * mq
+        entry_val = entry_p * mq
+        return_pct = (pnl / entry_val) * 100.0 if entry_val > 0 else 0.0
+
+        total_matched_qty += mq
+        total_realized_pnl += pnl
+        total_entry_value += entry_val
+        total_holding_days += m["holding_days"]
+
+        c_date = m["close_date"]
+        if c_date not in close_date_stats:
+            close_date_stats[c_date] = {"date": c_date, "qty": 0.0, "pnl": 0.0, "count": 0}
+        close_date_stats[c_date]["qty"] += mq
+        close_date_stats[c_date]["pnl"] += pnl
+        close_date_stats[c_date]["count"] += 1
+
+        settled_rows.append({
+            "position_type": m["position_type"],
+            "open_date": m["open_date"],
+            "close_date": m["close_date"],
+            "buy_date": m["buy_date"],
+            "sell_date": m["sell_date"],
+            "matched_qty": int(round(mq)),
+            "matched_lots": round(mq / NIFTY_LOT_SIZE, 2),
+            "buy_price": round(buy_p, 2),
+            "sell_price": round(sell_p, 2),
+            "entry_value": round(entry_val, 2),
+            "holding_days": m["holding_days"],
+            "return_pct": round(return_pct, 2),
+            "pnl": round(pnl, 2),
+            "comment": status,
+        })
+
+    # Sort newest square-off (close_date) first, and within same close_date newest open_date first (LIFO order)
+    settled_rows.sort(key=lambda r: (r["close_date"], r["open_date"]), reverse=True)
+
+    unsettled_long_qty = sum(x["remaining_qty"] for x in open_longs)
+    unsettled_short_qty = sum(x["remaining_qty"] for x in open_shorts)
+    if unsettled_long_qty > EPS:
+        unsettled_qty = int(round(unsettled_long_qty))
+        unsettled_side = "LONG"
+    elif unsettled_short_qty > EPS:
+        unsettled_qty = int(round(unsettled_short_qty))
+        unsettled_side = "SHORT"
+    else:
+        unsettled_qty = 0
+        unsettled_side = None
+
+    close_dates = [
+        {
+            "date": st["date"],
+            "qty": int(round(st["qty"])),
+            "lots": round(st["qty"] / NIFTY_LOT_SIZE, 2),
+            "pnl": round(st["pnl"], 2),
+            "count": st["count"],
+        }
+        for st in sorted(close_date_stats.values(), key=lambda x: x["date"], reverse=True)
+    ]
+
+    weighted_return_pct = (
+        round((total_realized_pnl / total_entry_value) * 100.0, 2)
+        if total_entry_value > 0
+        else 0.0
+    )
+    avg_holding_days = (
+        round(total_holding_days / len(settled_rows), 1)
+        if settled_rows
+        else None
+    )
+
+    lifo_summary = {
+        "settled_count": len(settled_rows),
+        "total_matched_qty": int(round(total_matched_qty)),
+        "total_matched_lots": round(total_matched_qty / NIFTY_LOT_SIZE, 2),
+        "total_realized_pnl": round(total_realized_pnl, 2),
+        "total_entry_value": round(total_entry_value, 2),
+        "weighted_return_pct": weighted_return_pct,
+        "avg_holding_days": avg_holding_days,
+        "fully_settled_count": fully_settled_count,
+        "partially_settled_count": partially_settled_count,
+        "unsettled_qty": unsettled_qty,
+        "unsettled_lots": round(unsettled_qty / NIFTY_LOT_SIZE, 2),
+        "unsettled_side": unsettled_side,
+        "close_dates": close_dates,
+    }
+
+    return settled_rows, lifo_summary
+
+
 def get_nifty_contract_history(symbol: str) -> dict:
     """
     Returns complete historical transactions, daily aggregated timeline, and
@@ -999,83 +1265,8 @@ def get_nifty_contract_history(symbol: str) -> dict:
 
     daily_timeline.sort(key=lambda x: (x["date"], x["buy_sell"]), reverse=True)
 
-    # Build Net Consolidation (netting paired Sell & Buy hedge legs for same expiry_code & option_type by date)
-    spread_date_map: Dict[str, dict] = {}
-    target_exp_code = meta["expiry_code"]
-    target_opt_type = meta["option_type"]
-
-    for t in all_txs:
-        t_meta = parse_nifty_fo_symbol(t["symbol"], known_expiry_date=expiry_map.get(t["symbol"]))
-        if t_meta["expiry_code"] != target_exp_code or t_meta["option_type"] != target_opt_type:
-            continue
-        d_str = t["trade_date"]
-        qty = float(t["quantity"])
-        price = float(t["price"])
-        bs = t["buy_sell"].upper()
-        t_ltp = _get_contract_ltp_5min(t["symbol"])
-
-        if d_str not in spread_date_map:
-            spread_date_map[d_str] = {
-                "sell_qty": 0.0,
-                "sell_val": 0.0,
-                "sell_ltp_num": 0.0,
-                "sell_ltp_den": 0.0,
-                "buy_qty": 0.0,
-                "buy_val": 0.0,
-                "buy_ltp_num": 0.0,
-                "buy_ltp_den": 0.0,
-            }
-        sd = spread_date_map[d_str]
-        if bs == "SELL":
-            sd["sell_qty"] += qty
-            sd["sell_val"] += qty * price
-            if t_ltp is not None:
-                sd["sell_ltp_num"] += qty * t_ltp
-                sd["sell_ltp_den"] += qty
-        elif bs == "BUY":
-            sd["buy_qty"] += qty
-            sd["buy_val"] += qty * price
-            if t_ltp is not None:
-                sd["buy_ltp_num"] += qty * t_ltp
-                sd["buy_ltp_den"] += qty
-
-    net_consolidation = []
-    for d_str in sorted(spread_date_map.keys(), reverse=True):
-        sd = spread_date_map[d_str]
-        s_qty = sd["sell_qty"]
-        b_qty = sd["buy_qty"]
-        if s_qty <= 0 and b_qty <= 0:
-            continue
-        sell_avg = round(sd["sell_val"] / s_qty, 2) if s_qty > 0 else 0.0
-        buy_avg = round(sd["buy_val"] / b_qty, 2) if b_qty > 0 else 0.0
-        sell_ltp = round(sd["sell_ltp_num"] / sd["sell_ltp_den"], 2) if sd["sell_ltp_den"] > 0 else None
-        buy_ltp = round(sd["buy_ltp_num"] / sd["buy_ltp_den"], 2) if sd["buy_ltp_den"] > 0 else None
-
-        lots = round((s_qty if s_qty > 0 else b_qty) / NIFTY_LOT_SIZE, 2)
-        net_avg = round(sell_avg - buy_avg, 2)
-        net_ltp = (
-            round((sell_ltp or 0.0) - (buy_ltp or 0.0), 2)
-            if (sell_ltp is not None or buy_ltp is not None)
-            else None
-        )
-        diff = round(net_avg - net_ltp, 2) if net_ltp is not None else None
-        diff_pct = (
-            round((diff / abs(net_avg)) * 100.0, 2)
-            if (diff is not None and net_avg != 0)
-            else None
-        )
-        net_consolidation.append({
-            "date": d_str,
-            "lots": lots,
-            "sell_avg_price": sell_avg,
-            "buy_avg_price": buy_avg,
-            "net_avg_price": net_avg,
-            "sell_ltp": sell_ltp,
-            "buy_ltp": buy_ltp,
-            "net_ltp": net_ltp,
-            "diff": diff,
-            "diff_pct": diff_pct,
-        })
+    # Compute LIFO Settlement for the selected strike contract
+    lifo_settlement, lifo_summary = compute_fo_contract_lifo_settlement(contract_txs)
 
     avg_buy_price = round(total_buy_val / total_buy_qty, 2) if total_buy_qty > 0 else 0.0
     avg_sell_price = round(total_sell_val / total_sell_qty, 2) if total_sell_qty > 0 else 0.0
@@ -1109,7 +1300,316 @@ def get_nifty_contract_history(symbol: str) -> dict:
         },
         "chart_data": chart_data,
         "daily_timeline": daily_timeline,
-        "net_consolidation": net_consolidation,
+        "lifo_settlement": lifo_settlement,
+        "lifo_summary": lifo_summary,
         "transactions": individual_rows,
     }
+
+
+DAILY_CANDLES_CACHE_PATH = os.path.join(DB_DIR, "zerodha_fo_daily_candles_cache.json")
+DAILY_CANDLES_CACHE_TTL_SECONDS = 3600  # 1 hour cache for daily historical candles
+
+
+def _get_kite_web_enctoken() -> Tuple[Optional[str], Optional[str]]:
+    """
+    Authenticates via Kite Web HTTP endpoint using user_id, password, and TOTP
+    to obtain `enctoken` for historical daily candle queries.
+    Returns (enctoken, user_id).
+    """
+    try:
+        import requests
+        import pyotp
+        from services.broker_api import get_zerodha_credentials
+
+        creds = get_zerodha_credentials()
+        username = creds.get("username")
+        password = creds.get("password")
+        totp_key = creds.get("totp_key")
+        if not username or not password or not totp_key:
+            return None, None
+
+        sess = requests.Session()
+        r1 = sess.post(
+            "https://kite.zerodha.com/api/login",
+            data={"user_id": username, "password": password},
+            timeout=15,
+        ).json()
+        req_id = r1.get("data", {}).get("request_id")
+        if not req_id:
+            return None, None
+
+        otp = pyotp.TOTP(totp_key.strip()).now()
+        sess.post(
+            "https://kite.zerodha.com/api/twofa",
+            data={
+                "user_id": username,
+                "request_id": req_id,
+                "twofa_value": otp,
+                "twofa_type": "totp",
+            },
+            timeout=15,
+        )
+        enctoken = sess.cookies.get("enctoken")
+        return enctoken, username
+    except Exception as e:
+        print(f"[FO Service] Error obtaining Kite Web enctoken: {e}")
+        return None, None
+
+
+def get_nifty_fo_spread_closing_trends(refresh: bool = False) -> dict:
+    """
+    Fetches last 12 months of daily closing prices for each open Nifty F&O spread
+    (e.g., DEC 2026 PE, MAR 2027 PE, DEC 2027 CE) and computes the daily
+    Net Credit based on closing prices (Sell Leg Close - Buy Leg Close).
+    """
+    from datetime import timedelta
+    import requests
+
+    raw_positions, _ = fetch_zerodha_nifty_positions(refresh=False)
+    _, expiry_map = load_all_nifty_fo_transactions()
+
+    # Load or initialize daily candle cache
+    candle_cache: dict = {}
+    if os.path.exists(DAILY_CANDLES_CACHE_PATH):
+        try:
+            with open(DAILY_CANDLES_CACHE_PATH, "r", encoding="utf-8") as f:
+                candle_cache = json.load(f)
+        except Exception:
+            candle_cache = {}
+
+    now_ts = time.time()
+    today_dt = date.today()
+    from_dt = today_dt - timedelta(days=365)
+    from_str = from_dt.isoformat()
+    to_str = today_dt.isoformat()
+
+    # Group open positions by (expiry_code, option_type)
+    spread_groups: Dict[Tuple[str, str], dict] = {}
+    tokens_needed: Dict[int, str] = {}
+
+    for pos in raw_positions:
+        sym = str(pos.get("tradingsymbol") or "").strip().upper()
+        if not sym.startswith("NIFTY"):
+            continue
+        qty = int(round(float(pos.get("quantity") or 0)))
+        if qty == 0:
+            continue
+
+        tok = int(pos.get("instrument_token") or 0)
+        meta = parse_nifty_fo_symbol(sym, known_expiry_date=expiry_map.get(sym))
+        ec = meta["expiry_code"]
+        opt_type = meta["option_type"]
+        if opt_type not in ("PE", "CE"):
+            continue
+
+        key = (ec, opt_type)
+        if key not in spread_groups:
+            spread_groups[key] = {
+                "expiry_code": ec,
+                "expiry_label": meta["expiry_label"],
+                "expiry_date": meta["expiry_date"],
+                "option_type": opt_type,
+                "sell_legs": [],
+                "buy_legs": [],
+            }
+
+        leg_info = {
+            "symbol": sym,
+            "instrument_token": tok,
+            "strike": meta["strike"],
+            "quantity": abs(qty),
+            "lots": round(abs(qty) / NIFTY_LOT_SIZE, 2),
+            "average_price": float(pos.get("average_price") or 0.0),
+            "last_price": float(pos.get("last_price") or 0.0),
+            "close_price": float(pos.get("close_price") or 0.0),
+        }
+        if qty < 0:
+            spread_groups[key]["sell_legs"].append(leg_info)
+        else:
+            spread_groups[key]["buy_legs"].append(leg_info)
+
+        if tok > 0:
+            tokens_needed[tok] = sym
+
+    # Determine which tokens need fresh daily candle download
+    tokens_to_fetch = []
+    for tok, sym in tokens_needed.items():
+        tok_key = str(tok)
+        cached_item = candle_cache.get(tok_key)
+        is_fresh = (
+            not refresh
+            and cached_item
+            and cached_item.get("version") == 2
+            and (now_ts - float(cached_item.get("fetched_at", 0))) < DAILY_CANDLES_CACHE_TTL_SECONDS
+            and cached_item.get("candles")
+        )
+        if not is_fresh:
+            tokens_to_fetch.append((tok, sym))
+
+    if tokens_to_fetch:
+        enctoken, user_id = _get_kite_web_enctoken()
+        if enctoken and user_id:
+            headers = {"Authorization": f"enctoken {enctoken}"}
+            for tok, sym in tokens_to_fetch:
+                try:
+                    resp = requests.get(
+                        f"https://kite.zerodha.com/oms/instruments/historical/{tok}/day",
+                        params={
+                            "user_id": user_id,
+                            "oi": 1,
+                            "from": from_str,
+                            "to": to_str,
+                        },
+                        headers=headers,
+                        timeout=15,
+                    ).json()
+                    raw_candles = resp.get("data", {}).get("candles", [])
+                    parsed_candles = {}
+                    for c in raw_candles:
+                        if len(c) >= 6:
+                            d_str = str(c[0])[:10]
+                            close_p = float(c[4])
+                            vol = float(c[5] or 0)
+                            # Only include days where the option contract actually traded (volume > 0)
+                            # to avoid stale carry-forward prices on illiquid days
+                            if vol > 0 and close_p > 0:
+                                parsed_candles[d_str] = close_p
+                    candle_cache[str(tok)] = {
+                        "symbol": sym,
+                        "version": 2,
+                        "fetched_at": now_ts,
+                        "candles": parsed_candles,
+                    }
+                except Exception as e:
+                    print(f"[FO Service] Error fetching daily candles for {sym} ({tok}): {e}")
+
+            try:
+                with open(DAILY_CANDLES_CACHE_PATH, "w", encoding="utf-8") as f:
+                    json.dump(candle_cache, f, indent=2)
+            except Exception as e:
+                print(f"[FO Service] Error saving daily candles cache: {e}")
+
+    # Build spread trend series sorted by expiry_date asc, then option_type
+    spreads_out = []
+    sorted_groups = sorted(
+        spread_groups.values(),
+        key=lambda g: (g["expiry_date"], g["option_type"]),
+    )
+
+    for g in sorted_groups:
+        sell_legs = g["sell_legs"]
+        buy_legs = g["buy_legs"]
+        if not sell_legs and not buy_legs:
+            continue
+
+        sell_qty = sum(l["quantity"] for l in sell_legs)
+        buy_qty = sum(l["quantity"] for l in buy_legs)
+        ref_qty = sell_qty if sell_qty > 0 else buy_qty
+        lots = round(ref_qty / NIFTY_LOT_SIZE, 2)
+
+        entry_sell_avg = (
+            sum(l["quantity"] * l["average_price"] for l in sell_legs) / sell_qty
+            if sell_qty > 0
+            else 0.0
+        )
+        entry_buy_avg = (
+            sum(l["quantity"] * l["average_price"] for l in buy_legs) / buy_qty
+            if buy_qty > 0
+            else 0.0
+        )
+        entry_net_pts = round(entry_sell_avg - entry_buy_avg, 2)
+        entry_net_val = round(entry_net_pts * ref_qty, 2)
+
+        sell_sym_label = ", ".join(l["symbol"] for l in sell_legs) if sell_legs else "—"
+        buy_sym_label = ", ".join(l["symbol"] for l in buy_legs) if buy_legs else "—"
+        sell_strike_label = ", ".join(f"{l['strike']} {g['option_type']}" for l in sell_legs)
+        buy_strike_label = ", ".join(f"{l['strike']} {g['option_type']}" for l in buy_legs)
+
+        # Collect common trading dates where all legs of this spread actively traded
+        common_dates_set = None
+        for l in sell_legs + buy_legs:
+            c_map = candle_cache.get(str(l["instrument_token"]), {}).get("candles", {})
+            leg_dates = set(c_map.keys())
+            if common_dates_set is None:
+                common_dates_set = leg_dates
+            else:
+                common_dates_set = common_dates_set & leg_dates
+
+        sorted_dates = sorted(common_dates_set or set())
+        daily_series = []
+
+        for d_str in sorted_dates:
+            s_close = (
+                sum(
+                    l["quantity"] * float(candle_cache[str(l["instrument_token"])]["candles"][d_str])
+                    for l in sell_legs
+                )
+                / sell_qty
+                if sell_qty > 0
+                else 0.0
+            )
+            b_close = (
+                sum(
+                    l["quantity"] * float(candle_cache[str(l["instrument_token"])]["candles"][d_str])
+                    for l in buy_legs
+                )
+                / buy_qty
+                if buy_qty > 0
+                else 0.0
+            )
+            net_close_pts = round(s_close - b_close, 2)
+            net_close_val = round(net_close_pts * ref_qty, 2)
+
+            daily_series.append({
+                "date": d_str,
+                "sell_close": round(s_close, 2),
+                "buy_close": round(b_close, 2),
+                "net_credit_pts": net_close_pts,
+                "net_credit_val": net_close_val,
+                "entry_net_credit_pts": entry_net_pts,
+                "entry_net_credit_val": entry_net_val,
+            })
+
+        net_pts_list = [r["net_credit_pts"] for r in daily_series]
+        min_pts = round(min(net_pts_list), 2) if net_pts_list else 0.0
+        max_pts = round(max(net_pts_list), 2) if net_pts_list else 0.0
+        avg_pts = round(sum(net_pts_list) / len(net_pts_list), 2) if net_pts_list else 0.0
+        latest_row = daily_series[-1] if daily_series else None
+
+        spreads_out.append({
+            "spread_id": f"{g['expiry_code']}_{g['option_type']}",
+            "title": f"{g['expiry_label']} {g['option_type']}",
+            "expiry_code": g["expiry_code"],
+            "expiry_label": g["expiry_label"],
+            "expiry_date": g["expiry_date"],
+            "option_type": g["option_type"],
+            "lots": lots,
+            "quantity": ref_qty,
+            "sell_symbol": sell_sym_label,
+            "buy_symbol": buy_sym_label,
+            "sell_strike_label": sell_strike_label,
+            "buy_strike_label": buy_strike_label,
+            "entry_sell_avg": round(entry_sell_avg, 2),
+            "entry_buy_avg": round(entry_buy_avg, 2),
+            "entry_net_credit_pts": entry_net_pts,
+            "entry_net_credit_val": entry_net_val,
+            "latest_date": latest_row["date"] if latest_row else None,
+            "latest_sell_close": latest_row["sell_close"] if latest_row else 0.0,
+            "latest_buy_close": latest_row["buy_close"] if latest_row else 0.0,
+            "latest_net_credit_pts": latest_row["net_credit_pts"] if latest_row else 0.0,
+            "latest_net_credit_val": latest_row["net_credit_val"] if latest_row else 0.0,
+            "min_net_credit_pts": min_pts,
+            "max_net_credit_pts": max_pts,
+            "avg_net_credit_pts": avg_pts,
+            "trading_days": len(daily_series),
+            "first_date": daily_series[0]["date"] if daily_series else None,
+            "daily_series": daily_series,
+        })
+
+    return {
+        "from_date": from_str,
+        "to_date": to_str,
+        "spreads": spreads_out,
+    }
+
 

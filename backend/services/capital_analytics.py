@@ -106,13 +106,15 @@ def _get_monthly_active_days(
     return {row.month: int(row.days_count or 1) for row in rows}
 
 
-def _get_monthly_realized_profit(
+def _get_realized_profit_breakdown(
     db: Session,
     broker: Optional[str] = None,
-) -> Dict[str, float]:
+) -> tuple[Dict[str, float], Dict[str, Dict[str, float]]]:
     """
-    Compute monthly realized profit from LIFO settlement.
-    Returns: { 'YYYY-MM': net_realized_pnl, ... }
+    Compute monthly and daily realized profit from LIFO settlement.
+    Returns:
+      - month_profit: { 'YYYY-MM': net_realized_pnl, ... }
+      - daily_profit_by_month: { 'YYYY-MM': { 'YYYY-MM-DD': net_realized_pnl, ... }, ... }
     """
     query = db.query(Transaction)
     from sqlalchemy import not_
@@ -135,6 +137,7 @@ def _get_monthly_realized_profit(
     settlement = compute_lifo_settlement(txs)
 
     month_profit: Dict[str, float] = {}
+    daily_profit_by_month: Dict[str, Dict[str, float]] = {}
     for row in settlement:
         if row.get("pnl") is None or row.get("sell_date") is None:
             continue
@@ -142,8 +145,23 @@ def _get_monthly_realized_profit(
         if isinstance(sd, str):
             sd = datetime.fromisoformat(sd)
         month_key = sd.strftime("%Y-%m")
-        month_profit[month_key] = month_profit.get(month_key, 0.0) + float(row["pnl"])
+        day_key = sd.strftime("%Y-%m-%d")
+        pnl_val = float(row["pnl"])
+        month_profit[month_key] = month_profit.get(month_key, 0.0) + pnl_val
+        if month_key not in daily_profit_by_month:
+            daily_profit_by_month[month_key] = {}
+        daily_profit_by_month[month_key][day_key] = (
+            daily_profit_by_month[month_key].get(day_key, 0.0) + pnl_val
+        )
 
+    return month_profit, daily_profit_by_month
+
+
+def _get_monthly_realized_profit(
+    db: Session,
+    broker: Optional[str] = None,
+) -> Dict[str, float]:
+    month_profit, _ = _get_realized_profit_breakdown(db, broker)
     return month_profit
 
 
@@ -171,14 +189,14 @@ def compute_capital_efficiency(
     For each month from Jan 2025 to present, compute:
     - Trading Efficiency %
     - Rotation Efficiency %
-    - Realized Profit
+    - Realized Profit (monthly + daily breakdown)
     - Daily Average Buy Value (Avg. Buy)
     - Daily Average Sell Value (Avg. Sell)
 
     Returns list of dicts sorted by month ascending.
     """
     monthly_bs = _get_monthly_buy_sell(db, broker)
-    monthly_profit = _get_monthly_realized_profit(db, broker)
+    monthly_profit, daily_profit_by_month = _get_realized_profit_breakdown(db, broker)
     monthly_active_days = _get_monthly_active_days(db, broker)
     all_months = _generate_month_sequence()
 
@@ -189,6 +207,10 @@ def compute_capital_efficiency(
         sells = monthly_bs.get(month, {}).get("sell", 0.0)
         profit = monthly_profit.get(month, 0.0)
         active_days = monthly_active_days.get(month, 0)
+        daily_profit = {
+            d: round(v, 2)
+            for d, v in sorted(daily_profit_by_month.get(month, {}).items())
+        }
 
         # Efficiency calculations (guarded against division by zero)
         trading_eff = (profit / sells * 100.0) if sells > 0 else 0.0
@@ -203,6 +225,7 @@ def compute_capital_efficiency(
             "total_buys": round(buys, 2),
             "total_sells": round(sells, 2),
             "realized_profit": round(profit, 2),
+            "daily_realized_profit": daily_profit,
             "trading_eff": round(trading_eff, 4),
             "rotation_eff": round(rotation_eff, 4),
             "avg_buy": round(avg_buy, 2),

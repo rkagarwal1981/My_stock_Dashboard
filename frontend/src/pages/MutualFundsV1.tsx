@@ -442,8 +442,12 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
   const handleSort = (secKey: string, field: SortField) => {
     setSortState(prev => {
       const curr = prev[secKey] || { field: 'change_crore', order: 'desc' };
+      const defaultInitialOrder: SortOrder =
+        secKey === 'REDUCED' && (field === 'change_crore' || field === 'change_pct')
+          ? 'asc'
+          : 'desc';
       const nextOrder: SortOrder =
-        curr.field === field ? (curr.order === 'desc' ? 'asc' : 'desc') : 'desc';
+        curr.field === field ? (curr.order === 'desc' ? 'asc' : 'desc') : defaultInitialOrder;
       return {
         ...prev,
         [secKey]: { field, order: nextOrder }
@@ -568,9 +572,9 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
       rows.length === 0
         ? 1
         : Math.max(
-            1,
-            ...rows.map(r => Math.abs(isExited ? r.prev_value_crore : isNew ? r.curr_value_crore : r.change_crore))
-          );
+          1,
+          ...rows.map(r => Math.abs(isExited ? r.prev_value_crore : isNew ? r.curr_value_crore : r.change_crore))
+        );
 
     return (
       <Card
@@ -693,15 +697,50 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
                   </TableCell>
                   <TableCell
                     align="right"
-                    sx={{ bgcolor: '#131520', color: '#94a3b8', fontWeight: 700, fontSize: 14.5, py: 1.25 }}
+                    sx={{ bgcolor: '#131520', color: '#94a3b8', fontWeight: 700, fontSize: 14.5, py: 1.25, whiteSpace: 'nowrap' }}
                   >
-                    <TableSortLabel
-                      active={sortCfg.field === 'change_crore'}
-                      direction={sortCfg.field === 'change_crore' ? sortCfg.order : 'desc'}
-                      onClick={() => handleSort(key, 'change_crore')}
-                    >
-                      Change from Prev Month
-                    </TableSortLabel>
+                    {!isNew && !isExited ? (
+                      <Box sx={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 1 }}>
+                        <span style={{ color: '#94a3b8', fontSize: 13.5 }}>Change:</span>
+                        <TableSortLabel
+                          active={sortCfg.field === 'change_crore'}
+                          direction={sortCfg.field === 'change_crore' ? sortCfg.order : 'desc'}
+                          onClick={() => handleSort(key, 'change_crore')}
+                          sx={{
+                            px: 0.75,
+                            py: 0.2,
+                            borderRadius: 1,
+                            bgcolor: sortCfg.field === 'change_crore' ? 'rgba(59,130,246,0.16)' : 'transparent',
+                            border: sortCfg.field === 'change_crore' ? '1px solid rgba(59,130,246,0.4)' : '1px solid transparent'
+                          }}
+                        >
+                          Value
+                        </TableSortLabel>
+                        <span style={{ color: '#475569' }}>|</span>
+                        <TableSortLabel
+                          active={sortCfg.field === 'change_pct'}
+                          direction={sortCfg.field === 'change_pct' ? sortCfg.order : 'desc'}
+                          onClick={() => handleSort(key, 'change_pct')}
+                          sx={{
+                            px: 0.75,
+                            py: 0.2,
+                            borderRadius: 1,
+                            bgcolor: sortCfg.field === 'change_pct' ? 'rgba(59,130,246,0.16)' : 'transparent',
+                            border: sortCfg.field === 'change_pct' ? '1px solid rgba(59,130,246,0.4)' : '1px solid transparent'
+                          }}
+                        >
+                          %age
+                        </TableSortLabel>
+                      </Box>
+                    ) : (
+                      <TableSortLabel
+                        active={sortCfg.field === 'change_crore'}
+                        direction={sortCfg.field === 'change_crore' ? sortCfg.order : 'desc'}
+                        onClick={() => handleSort(key, 'change_crore')}
+                      >
+                        Change from Prev Month
+                      </TableSortLabel>
+                    )}
                   </TableCell>
                 </TableRow>
               </TableHead>
@@ -715,7 +754,7 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
                       Math.round(
                         (Math.abs(isExited ? row.prev_value_crore : isNew ? row.curr_value_crore : row.change_crore) /
                           maxAbsChange) *
-                          100
+                        100
                       )
                     );
 
@@ -775,11 +814,11 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
                         {/* Current Value (Cr) */}
                         <TableCell align="right" sx={{ py: 1.35, borderBottom: '1px solid #1e2235', whiteSpace: 'nowrap' }}>
                           <Typography sx={{ fontSize: 16.25, fontWeight: 700, color: isExited ? '#94a3b8' : '#f8fafc' }}>
-                            ₹{displayValueCr.toFixed(2)} Cr
+                            ₹{Math.round(displayValueCr).toLocaleString('en-IN')} Cr
                           </Typography>
                           {!isNew && !isExited && (
                             <Typography variant="caption" sx={{ color: '#64748b', fontSize: 13 }}>
-                              Prev: ₹{row.prev_value_crore.toFixed(2)} Cr
+                              Prev: ₹{Math.round(row.prev_value_crore).toLocaleString('en-IN')} Cr
                             </Typography>
                           )}
                           {isExited && (
@@ -818,7 +857,7 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
                                   }}
                                 />
                                 <Typography sx={{ fontSize: 16.25, fontWeight: 800, color: '#38bdf8' }}>
-                                  +₹{row.curr_value_crore.toFixed(2)} Cr
+                                  +₹{Math.round(row.curr_value_crore).toLocaleString('en-IN')} Cr
                                 </Typography>
                               </Box>
                             ) : isExited ? (
@@ -835,7 +874,7 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
                                   }}
                                 />
                                 <Typography sx={{ fontSize: 16.25, fontWeight: 800, color: '#ef4444' }}>
-                                  -₹{row.prev_value_crore.toFixed(2)} Cr (-100%)
+                                  -₹{Math.round(row.prev_value_crore).toLocaleString('en-IN')} Cr (-100%)
                                 </Typography>
                               </Box>
                             ) : (
@@ -847,7 +886,7 @@ const MutualFundsV1: React.FC<MutualFundsV1Props> = () => {
                                   whiteSpace: 'nowrap'
                                 }}
                               >
-                                {row.change_crore >= 0 ? '▲ +' : '▼ -'}₹{Math.abs(row.change_crore).toFixed(2)} Cr (
+                                {row.change_crore >= 0 ? '▲ +' : '▼ -'}₹{Math.round(Math.abs(row.change_crore)).toLocaleString('en-IN')} Cr (
                                 {row.change_pct >= 0 ? '+' : ''}
                                 {row.change_pct.toFixed(1)}%)
                               </Typography>

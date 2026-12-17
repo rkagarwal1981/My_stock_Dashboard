@@ -64,8 +64,10 @@ const Settings: React.FC = () => {
       label: 'Dhan',
       color: '#10b981',
       fields: [
-        { key: 'username', label: 'Client ID', type: 'text', required: true },
-        { key: 'password', label: 'Access Token', type: 'password', required: true }
+        { key: 'username', label: 'Client ID (e.g. 1100...)', type: 'text', required: true },
+        { key: 'pin', label: '6-Digit Login PIN (for Auto-Token)', type: 'password', required: false, helperText: 'Used with TOTP to auto-generate 24h token daily' },
+        { key: 'totp_key', label: 'TOTP Secret Key (for Auto-Token)', type: 'password', required: false, helperText: 'Base32 secret from Dhan TOTP setup — no manual daily token needed' },
+        { key: 'password', label: 'Access Token (optional if PIN + TOTP set)', type: 'password', required: false, helperText: 'Auto-filled/renewed when PIN + TOTP are provided' }
       ]
     }
   ];
@@ -74,7 +76,7 @@ const Settings: React.FC = () => {
     mstock: { username: '', password: '', api_key: '', totp_key: '' },
     mstock_ka: { username: '', password: '', api_key: '', totp_key: '' },
     zerodha: { username: '', password: '', api_key: '', api_secret: '', pin: '', totp_key: '' },
-    dhan: { username: '', password: '' }
+    dhan: { username: '', pin: '', totp_key: '', password: '' }
   });
 
   const [showPass, setShowPass] = useState<Record<string, boolean>>({});
@@ -149,11 +151,11 @@ const Settings: React.FC = () => {
       const res = await axios.post('/api/credentials/test', {
         broker_name: bKey,
         username: c.username,
-        password: c.password,
+        password: c.password || '',
         totp_key: c.totp_key || null,
         api_key: c.api_key || null,
-        pin: null,
-        api_secret: null
+        pin: c.pin || null,
+        api_secret: c.api_secret || null
       });
       
       const { status, message } = res.data;
@@ -266,7 +268,7 @@ const Settings: React.FC = () => {
                   })}
                 </Box>
 
-                {['mstock', 'mstock_ka'].includes(b.key) && (
+                {['mstock', 'mstock_ka', 'dhan'].includes(b.key) && (
                   <Button
                     fullWidth
                     variant="outlined"
@@ -290,7 +292,7 @@ const Settings: React.FC = () => {
                   startIcon={saving === b.key ? <CircularProgress size={18} color="inherit" /> : <SaveIcon />}
                   onClick={() => handleSave(b)}
                   disabled={saving === b.key || testing === b.key}
-                  sx={{ mt: !['mstock', 'mstock_ka'].includes(b.key) ? 'auto' : 0, bgcolor: b.color, '&:hover': { bgcolor: b.color, opacity: 0.85 } }}
+                  sx={{ mt: !['mstock', 'mstock_ka', 'dhan'].includes(b.key) ? 'auto' : 0, bgcolor: b.color, '&:hover': { bgcolor: b.color, opacity: 0.85 } }}
                 >
                   Save {b.label}
                 </Button>

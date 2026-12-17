@@ -35,6 +35,7 @@ const HoldingAnalysis = lazy(() => import('./pages/HoldingAnalysis'));
 const ExpensesInterest = lazy(() => import('./pages/ExpensesInterest'));
 const FOTrading = lazy(() => import('./pages/FOTrading'));
 const LatestNews = lazy(() => import('./pages/LatestNews'));
+const Commodity = lazy(() => import('./pages/Commodity'));
 
 // Material UI components
 import {
@@ -324,22 +325,29 @@ function App() {
     }
   }, [isAuthenticated, dispatch]);
 
-  // Trigger manual transaction folder scan
+  // Trigger manual transaction folder scan & live current order sync across all brokers
   const handleScanDirectory = async () => {
     try {
       setGlobalLoading(true);
       const res = await axios.post('/api/transactions/scan');
       const importedCount = res.data.imported_files?.length || 0;
+      const syncedOrders = res.data.synced_orders || 0;
       const errorsCount = res.data.errors?.length || 0;
 
-      if (importedCount > 0) {
-        showToast(`Scan complete: Imported ${importedCount} files successfully!`, 'success');
+      window.dispatchEvent(new Event('orders-synced'));
+
+      if (syncedOrders > 0 || importedCount > 0) {
+        showToast(
+          `Synced current orders from all brokers (${syncedOrders} new orders, ${importedCount} files imported)!`,
+          'success'
+        );
         fetchAllData(false);
       } else if (errorsCount > 0) {
-        showToast(`Scan complete with errors. Check audit logs.`, 'error');
+        showToast(`Sync completed with errors. Check audit logs.`, 'error');
         fetchAllData(false);
       } else {
-        showToast(`Scan complete: No new transaction files found.`, 'info');
+        showToast(`Synced current orders from all brokers (Order Book is up to date).`, 'success');
+        fetchAllData(false);
       }
     } catch (err: any) {
       showToast(err.response?.data?.detail || 'Scan failed.', 'error');
@@ -497,6 +505,8 @@ function App() {
               return <Holdings onViewStock={handleViewStock} onScrape={triggerScrape} showToast={showToast} />;
             case 'fo-trading':
               return <FOTrading showToast={showToast} />;
+            case 'commodity':
+              return <Commodity showToast={showToast} />;
             case 'latest-news':
               return <LatestNews onViewStock={handleViewStockInNewTab} showToast={showToast} />;
             case 'watchlist':
@@ -565,6 +575,8 @@ function App() {
                 ? `Details: ${selectedStock}`
                 : activeTab === 'fo-trading'
                 ? 'F&O TRADING (NIFTY - ZERODHA)'
+                : activeTab === 'commodity'
+                ? 'COMMODITY (GOLD & SILVER FUTURES - DHAN)'
                 : activeTab === 'latest-news'
                 ? 'LATEST NEWS (LIVE HOLDINGS)'
                 : activeTab === 'mutual-funds-v1'
@@ -632,6 +644,7 @@ function App() {
               { id: 'holdings', text: 'Live Holdings', icon: <AccountBalanceWalletIcon /> },
               { id: 'latest-news', text: 'Latest News', icon: <NewspaperIcon /> },
               { id: 'fo-trading', text: 'F&O Trading (Nifty)', icon: <CandlestickChartIcon /> },
+              { id: 'commodity', text: 'Commodity', icon: <CandlestickChartIcon /> },
               { id: 'holding-analysis', text: 'Holding Analysis', icon: <PieChartIcon /> },
               { id: 'targets', text: 'Target Setting', icon: <TrackChangesIcon /> },
               { id: 'watchlist', text: 'Watchlist', icon: <StarIcon /> },

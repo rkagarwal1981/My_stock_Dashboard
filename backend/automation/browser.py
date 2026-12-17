@@ -90,6 +90,7 @@ def parse_generic_holding(item: dict, broker: str) -> Optional[dict]:
     # Resolve last traded price (LTP)
     ltp = float(
         item.get("ltp") or 
+        item.get("lastTradedPrice") or 
         item.get("lastPrice") or 
         item.get("last_price") or 
         item.get("closePrice") or 
@@ -636,32 +637,197 @@ def run_mstock_scraper(username: str, password_decrypted: str, pin_decrypted: Op
             
     return holdings
 
-def run_dhan_scraper(username: str, password_decrypted: str, pin_decrypted: Optional[str] = None, totp_key: Optional[str] = None, api_key: Optional[str] = None, api_secret: Optional[str] = None) -> List[dict]:
-    """Scrapes holdings from Dhan using official SDK (and Playwright fallback)."""
-    holdings = []
-    
-    # Attempt official DhanHQ API Connection
-    # username = client_id, password_decrypted = access_token
-    if username and password_decrypted and len(password_decrypted) > 30:
+def _persist_dhan_token_to_db(client_id: str, new_token: str) -> None:
+    """Persists a newly generated or renewed Dhan access token directly to BrokerCredentials in SQLite."""
+    try:
+        from services.database import SessionLocal
+        from models.credentials import BrokerCredentials
+        from api.auth import encrypt_value
+        db = SessionLocal()
         try:
-            from dhanhq import dhanhq, DhanContext
-            print(f"Attempting Dhan API connection for client: {username}...")
-            dhan = dhanhq(DhanContext(username, password_decrypted))
-            response = dhan.get_holdings()
-            
+            creds = db.query(BrokerCredentials).filter_by(broker_name="dhan").all()
+            for c in creds:
+                c.encrypted_password = encrypt_value(new_token)
+            db.commit()
+        finally:
+            db.close()
+    except Exception as e:
+        print(f"[Dhan Auto-Auth] Could not persist new token to DB: {e}")
+
+
+def _get_jwt_remaining_seconds(token: str) -> Optional[float]:
+    """Returns remaining validity in seconds from a JWT's exp claim without external libraries."""
+    try:
+        import base64
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return None
+        payload_b64 = parts[1]
+        padding = "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding).decode("utf-8"))
+        exp = payload.get("exp")
+        if exp:
+            return float(exp) - time.time()
+    except Exception:
+        pass
+    return None
+
+
+def generate_dhan_access_token(client_id: str, pin: Optional[str], totp_key: Optional[str], existing_token: Optional[str] = None) -> Optional[str]:
+    """
+    Automatically obtains a valid Dhan Access Token:
+    1. If an existing token is valid and has > 2 hours remaining, use it directly.
+    2. If an existing token is valid and has <= 2 hours remaining, renew it via https://api.dhan.co/v2/RenewToken and persist to DB.
+    3. If no valid token (or expired) and PIN + TOTP Secret Key are provided, generate a brand-new 24h token via
+       https://auth.dhan.co/app/generateAccessToken and persist to DB.
+    """
+    import requests
+    import pyotp
+
+    # Check existing token validity first via JWT exp claim
+    if client_id and existing_token and len(existing_token.strip()) > 30:
+        token = existing_token.strip()
+        rem_sec = _get_jwt_remaining_seconds(token)
+        if rem_sec is not None and rem_sec > 7200:
+            # More than 2 hours remaining — use directly without rotating
+            return token
+        elif rem_sec is None or rem_sec > 60:
+            # Still active but nearing expiry — renew it and persist new token immediately
+            try:
+                resp = requests.get(
+                    "https://api.dhan.co/v2/RenewToken",
+                    headers={
+                        "access-token": token,
+                        "dhanClientId": client_id.strip(),
+                        "Accept": "application/json",
+                    },
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() if resp.content else {}
+                    renewed = data.get("accessToken") or data.get("access_token") or data.get("token")
+                    if renewed:
+                        print(f"[Dhan Auto-Auth] Renewed 24h access token for client {client_id}.")
+                        _persist_dhan_token_to_db(client_id, renewed)
+                        return renewed
+            except Exception as e:
+                print(f"[Dhan Auto-Auth] Token renewal check notice: {e}")
+            if rem_sec and rem_sec > 0:
+                return token
+
+    # Auto-generate fresh token using Client ID + PIN + TOTP Secret Key
+    if client_id and pin and totp_key:
+        try:
+            clean_totp_secret = totp_key.strip().replace(" ", "")
+            totp_code = pyotp.TOTP(clean_totp_secret).now()
+            resp = requests.post(
+                "https://auth.dhan.co/app/generateAccessToken",
+                params={
+                    "dhanClientId": client_id.strip(),
+                    "pin": pin.strip(),
+                    "totp": totp_code,
+                },
+                headers={"Accept": "application/json"},
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                data = resp.json() if resp.content else {}
+                new_token = data.get("accessToken") or data.get("access_token")
+                if new_token:
+                    print(f"[Dhan Auto-Auth] Generated fresh 24h access token via TOTP for client {client_id}.")
+                    _persist_dhan_token_to_db(client_id, new_token)
+                    return new_token
+            print(f"[Dhan Auto-Auth] TOTP token generation returned HTTP {resp.status_code}: {resp.text}")
+        except Exception as e:
+            print(f"[Dhan Auto-Auth] Failed to auto-generate token via TOTP: {e}")
+
+    return existing_token.strip() if (existing_token and len(existing_token.strip()) > 30) else None
+
+
+def run_dhan_scraper(username: str, password_decrypted: str, pin_decrypted: Optional[str] = None, totp_key: Optional[str] = None, api_key: Optional[str] = None, api_secret: Optional[str] = None) -> List[dict]:
+    """Scrapes holdings from Dhan using TOTP auto-token generation, official REST API / SDK, and Playwright fallback."""
+    holdings = []
+
+    access_token = generate_dhan_access_token(
+        client_id=username,
+        pin=pin_decrypted,
+        totp_key=totp_key,
+        existing_token=password_decrypted,
+    )
+
+    # Attempt official DhanHQ API v2 / SDK Connection
+    if username and access_token and len(access_token) > 30:
+        try:
+            import requests
+            from services.market_data import fetch_live_prices
+
+            print(f"Attempting Dhan API v2 holdings fetch for client: {username}...")
+            resp = requests.get(
+                "https://api.dhan.co/v2/holdings",
+                headers={
+                    "access-token": access_token,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                timeout=15,
+            )
             data = []
-            if isinstance(response, dict):
-                data = response.get("data", [])
+            if resp.status_code == 200:
+                payload = resp.json()
+                data = payload.get("data", payload) if isinstance(payload, dict) else payload
             else:
-                data = response
-                
+                # Fallback to dhanhq SDK if installed
+                from dhanhq import dhanhq, DhanContext
+                dhan = dhanhq(DhanContext(username, access_token))
+                sdk_resp = dhan.get_holdings()
+                data = sdk_resp.get("data", sdk_resp) if isinstance(sdk_resp, dict) else sdk_resp
+
             if isinstance(data, list):
                 for item in data:
-                    h = parse_generic_holding(item, "Dhan")
+                    # Normalize Dhan specific fields (totalQty, avgCostPrice, tradingSymbol)
+                    norm_item = dict(item)
+                    if "totalQty" in item and "quantity" not in norm_item:
+                        norm_item["quantity"] = item.get("totalQty", 0)
+                    if "avgCostPrice" in item and "avg_price" not in norm_item:
+                        norm_item["avg_price"] = item.get("avgCostPrice", 0)
+                    h = parse_generic_holding(norm_item, "Dhan")
                     if h and h["quantity"] > 0:
                         holdings.append(h)
-                
+
                 if holdings:
+                    # Enrich with live LTPs from Yahoo Finance if Dhan holdings endpoint doesn't include live LTP
+                    try:
+                        live_map = fetch_live_prices([h["script"] for h in holdings])
+                        for h in holdings:
+                            lp = live_map.get(h["script"], {}).get("price", 0.0)
+                            if lp and lp > 0:
+                                h["ltp"] = lp
+                                h["current_value"] = h["quantity"] * lp
+                                h["pnl"] = h["current_value"] - (h["quantity"] * h["avg_price"])
+                    except Exception:
+                        pass
+                    # Save Dhan_Holdings_Snapshot.csv in workspace root so Scan Local Imports preserves Dhan holdings
+                    try:
+                        import pandas as pd
+                        workspace_root = os.path.dirname(BASE_DIR)
+                        snap_rows = [
+                            {
+                                "Broker": "Dhan",
+                                "Scrip": h["script"],
+                                "Quantity": h["quantity"],
+                                "Avg Price": h["avg_price"],
+                                "LTP": h["ltp"],
+                                "Current Value": h["current_value"],
+                                "P&L": h["pnl"],
+                            }
+                            for h in holdings
+                        ]
+                        pd.DataFrame(snap_rows).to_csv(
+                            os.path.join(workspace_root, "Dhan_Holdings_Snapshot.csv"), index=False
+                        )
+                    except Exception as e_csv:
+                        print(f"Error saving Dhan_Holdings_Snapshot.csv: {e_csv}")
+
                     automation_states["dhan"]["status"] = "SUCCESS"
                     return holdings
         except Exception as e:

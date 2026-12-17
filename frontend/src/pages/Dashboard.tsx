@@ -185,6 +185,9 @@ const Dashboard: React.FC<DashboardProps> = ({ onViewStock, onScrape }) => {
       }
     });
 
+    const dailyProfitMap: Record<string, number> | undefined =
+      efficiencyMap[selectedMonth]?.daily_realized_profit;
+
     return Object.keys(dailyMap)
       .sort()
       .map((dateStr) => {
@@ -195,9 +198,10 @@ const Dashboard: React.FC<DashboardProps> = ({ onViewStock, onScrape }) => {
           date: dayLabel,
           purchase: Math.round(dailyMap[dateStr].purchase),
           sell: Math.round(dailyMap[dateStr].sell),
+          realizedProfit: dailyProfitMap ? Math.round(dailyProfitMap[dateStr] ?? 0) : null,
         };
       });
-  }, [transactions, selectedMonth, selectedBroker]);
+  }, [transactions, selectedMonth, selectedBroker, efficiencyMap]);
 
   // Compute average daily buy & sell for trendlines
   const avgDailyBuy = useMemo(() => {
@@ -479,15 +483,51 @@ const Dashboard: React.FC<DashboardProps> = ({ onViewStock, onScrape }) => {
                   tickFormatter={(v) => v >= 100000 ? `₹${(v/100000).toFixed(1)}L` : v >= 1000 ? `₹${(v/1000).toFixed(0)}K` : `₹${v}`}
                   style={{ fontSize: 11 }}
                 />
-                <Tooltip 
+                <Tooltip
                   cursor={{ fill: 'none' }}
-                  contentStyle={{ backgroundColor: '#161824', borderColor: '#2a2e43', borderRadius: 8 }}
-                  itemStyle={{ fontSize: 13 }}
-                  labelStyle={{ fontWeight: 600, color: '#f8fafc', marginBottom: 4 }}
-                  formatter={(value: any, name: any) => [
-                    `₹${Number(value).toLocaleString('en-IN')}`, 
-                    name === 'purchase' ? 'Total Buy' : 'Total Sell'
-                  ]}
+                  content={({ active, payload, label }) => {
+                    if (!active || !payload || payload.length === 0) return null;
+                    const row = payload[0]?.payload;
+                    const buyVal = Number(row?.purchase ?? 0);
+                    const sellVal = Number(row?.sell ?? 0);
+                    const rp = row?.realizedProfit;
+                    const rpColor =
+                      rp == null || rp === 0 ? '#94a3b8' : rp > 0 ? '#10b981' : '#ef4444';
+                    const rpText =
+                      rp == null
+                        ? '—'
+                        : rp === 0
+                          ? '₹0'
+                          : `${rp > 0 ? '+' : '-'}₹${Math.abs(rp).toLocaleString('en-IN')}`;
+
+                    return (
+                      <Box
+                        sx={{
+                          bgcolor: '#161824',
+                          border: '1px solid #2a2e43',
+                          borderRadius: '8px',
+                          px: 1.75,
+                          py: 1.25,
+                          boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
+                        }}
+                      >
+                        <Typography sx={{ fontWeight: 700, color: '#f8fafc', fontSize: 13.5, mb: 0.75 }}>
+                          {label}
+                        </Typography>
+                        <Typography sx={{ fontSize: 13, color: '#10b981', mb: 0.35 }}>
+                          Total Buy : ₹{buyVal.toLocaleString('en-IN')}
+                        </Typography>
+                        <Typography sx={{ fontSize: 13, color: '#ef4444', mb: 0.6 }}>
+                          Total Sell : ₹{sellVal.toLocaleString('en-IN')}
+                        </Typography>
+                        <Box sx={{ borderTop: '1px solid #2a2e43', pt: 0.6 }}>
+                          <Typography sx={{ fontSize: 13, fontWeight: 700, color: rpColor }}>
+                            Realized Profit : {rpText}
+                          </Typography>
+                        </Box>
+                      </Box>
+                    );
+                  }}
                 />
                 <Legend 
                   verticalAlign="top" 

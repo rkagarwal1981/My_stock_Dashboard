@@ -14,6 +14,7 @@ class TargetSetting(Base):
     category = Column(String, nullable=True)  # 'Technical', 'Fundamental', etc.
     comment = Column(String, nullable=True)
     triggered = Column(Integer, default=0)  # 0=No, 1=Yes (SQLite boolean)
+    triggered_at = Column(DateTime(timezone=True), nullable=True)
     bookmark = Column(String, nullable=True)  # 'red','orange','yellow','green','blue' or null
     created_at = Column(DateTime(timezone=True), default=func.now())
     updated_at = Column(DateTime(timezone=True), default=func.now(), onupdate=func.now())

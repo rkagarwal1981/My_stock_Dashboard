@@ -43,6 +43,9 @@ import {
   ResponsiveContainer,
   BarChart,
   Bar,
+  LineChart,
+  Line,
+  ReferenceLine,
   XAxis,
   YAxis,
   Tooltip as RechartsTooltip,
@@ -117,7 +120,26 @@ const FOTrading: React.FC<FOTradingProps> = ({ showToast }) => {
 
   // Chart & History table view controls
   const [chartMetric, setChartMetric] = useState<'lots' | 'price'>('lots');
-  const [historyTab, setHistoryTab] = useState<0 | 1 | 2>(0); // 0 = All Executions, 1 = Daily Consolidated, 2 = Net Consolidation
+  const [historyTab, setHistoryTab] = useState<0 | 1 | 2>(0); // 0 = All Executions, 1 = Daily Consolidated, 2 = LIFO Settlement
+  const [lifoCloseDateFilter, setLifoCloseDateFilter] = useState<string>('ALL');
+
+  // 12-Month Spread Daily Closing Net Credit Trends state
+  const [spreadTrends, setSpreadTrends] = useState<any[]>([]);
+  const [spreadTrendsLoading, setSpreadTrendsLoading] = useState<boolean>(false);
+  const [selectedSpreadId, setSelectedSpreadId] = useState<string>('ALL');
+  const [showLegLines, setShowLegLines] = useState<boolean>(false);
+
+  const loadSpreadTrends = useCallback(async (refresh = false) => {
+    try {
+      setSpreadTrendsLoading(true);
+      const res = await axios.get(`/api/fo/nifty/spread-trends?refresh=${refresh}`);
+      setSpreadTrends(res.data?.spreads || []);
+    } catch (err) {
+      console.error('Failed to load spread daily closing trends:', err);
+    } finally {
+      setSpreadTrendsLoading(false);
+    }
+  }, []);
 
   const loadDashboard = useCallback(async (refresh = false) => {
     try {
@@ -163,10 +185,12 @@ const FOTrading: React.FC<FOTradingProps> = ({ showToast }) => {
 
   useEffect(() => {
     loadDashboard(false);
+    loadSpreadTrends(false);
   }, []);
 
   useEffect(() => {
     if (selectedSymbol) {
+      setLifoCloseDateFilter('ALL');
       loadContractHistory(selectedSymbol);
     }
   }, [selectedSymbol, loadContractHistory]);
@@ -1657,13 +1681,13 @@ const FOTrading: React.FC<FOTradingProps> = ({ showToast }) => {
                             sx={{ minHeight: 34, textTransform: 'none', fontSize: 14.5, fontWeight: 600, py: 0.5 }}
                           />
                           <Tab
-                            label={`Net Consolidation (${historyData.net_consolidation?.length || 0})`}
+                            label={`LIFO Settlement (${historyData.lifo_settlement?.length || 0})`}
                             sx={{ minHeight: 34, textTransform: 'none', fontSize: 14.5, fontWeight: 600, py: 0.5 }}
                           />
                         </Tabs>
                       </Box>
 
-                      <Box sx={{ maxHeight: 365, overflowY: 'auto' }}>
+                      <Box sx={{ maxHeight: 365, overflowY: 'auto', overflowX: 'auto' }}>
                         {historyTab === 0 ? (
                           <Table size="small" stickyHeader>
                             <TableHead>
@@ -1805,63 +1829,311 @@ const FOTrading: React.FC<FOTradingProps> = ({ showToast }) => {
                               })}
                             </TableBody>
                           </Table>
-                        ) : (
-                          <Table size="small" stickyHeader>
-                            <TableHead>
-                              <TableRow>
-                                <TableCell sx={{ bgcolor: '#161824', fontSize: 14.5, fontWeight: 700, color: 'text.secondary' }}>Trade Date</TableCell>
-                                <TableCell align="right" sx={{ bgcolor: '#161824', fontSize: 14.5, fontWeight: 700, color: 'text.secondary' }}>Total Lots</TableCell>
-                                <TableCell align="right" sx={{ bgcolor: '#161824', fontSize: 14.5, fontWeight: 700, color: 'text.secondary' }}>Net Weighted Avg Price</TableCell>
-                                <TableCell align="right" sx={{ bgcolor: '#161824', fontSize: 14.5, fontWeight: 700, color: 'text.secondary' }}>Net Current LTP</TableCell>
-                                <TableCell align="right" sx={{ bgcolor: '#161824', fontSize: 14.5, fontWeight: 700, color: 'text.secondary' }}>Difference</TableCell>
-                                <TableCell align="right" sx={{ bgcolor: '#161824', fontSize: 14.5, fontWeight: 700, color: 'text.secondary' }}>%age</TableCell>
-                              </TableRow>
-                            </TableHead>
-                            <TableBody>
-                              {(historyData.net_consolidation || []).map((row: any, idx: number) => {
-                                const netAvg = Number(row.net_avg_price || 0);
-                                const netLtp = row.net_ltp != null ? Number(row.net_ltp) : null;
-                                const diff = row.diff != null ? Number(row.diff) : (netLtp != null ? netAvg - netLtp : null);
-                                const diffPct = row.diff_pct != null ? Number(row.diff_pct) : (diff != null && netAvg !== 0 ? (diff / Math.abs(netAvg)) * 100 : null);
-                                const diffColor = diff == null ? '#94a3b8' : diff >= 0 ? '#10b981' : '#ef4444';
+                        ) : (() => {
+                          const allLifoRows: any[] = historyData.lifo_settlement || [];
+                          const lifoSum = historyData.lifo_summary || {};
+                          const closeDates: any[] = lifoSum.close_dates || [];
+                          const filteredLifoRows =
+                            lifoCloseDateFilter === 'ALL'
+                              ? allLifoRows
+                              : allLifoRows.filter((r: any) => r.close_date === lifoCloseDateFilter);
 
-                                return (
-                                  <TableRow key={idx} hover>
-                                    <TableCell sx={{ fontSize: 15.6, fontWeight: 600, py: 1 }}>{fmtDate(row.date)}</TableCell>
-                                    <TableCell align="right" sx={{ fontSize: 15.6, fontWeight: 700, py: 1 }}>
-                                      {row.lots}L
-                                    </TableCell>
-                                    <TableCell align="right" sx={{ fontSize: 15.6, py: 1 }}>
-                                      ₹{netAvg.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                                    </TableCell>
-                                    <TableCell align="right" sx={{ fontSize: 15.6, fontWeight: 700, py: 1, color: '#06b6d4' }}>
-                                      {netLtp != null
-                                        ? `₹${netLtp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                                        : '—'}
-                                    </TableCell>
-                                    <TableCell align="right" sx={{ fontSize: 15.6, fontWeight: 700, py: 1, color: diffColor }}>
-                                      {diff != null
-                                        ? `${diff >= 0 ? '+' : '-'}₹${Math.abs(diff).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                                        : '—'}
-                                    </TableCell>
-                                    <TableCell align="right" sx={{ fontSize: 15.6, fontWeight: 700, py: 1, color: diffColor }}>
-                                      {diffPct != null
-                                        ? `${diffPct >= 0 ? '+' : ''}${diffPct.toFixed(2)}%`
-                                        : '—'}
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                              {(historyData.net_consolidation || []).length === 0 && (
-                                <TableRow>
-                                  <TableCell colSpan={6} align="center" sx={{ py: 4, fontSize: 15.6, color: 'text.secondary' }}>
-                                    No paired net consolidation records found for {selectedSymbol}.
-                                  </TableCell>
-                                </TableRow>
+                          const totalMatchedQty = filteredLifoRows.reduce((acc: number, r: any) => acc + Number(r.matched_qty || 0), 0);
+                          const lotSize = Number(historyData.lot_size || 65);
+                          const totalMatchedLots = Math.round((totalMatchedQty / lotSize) * 100) / 100;
+                          const totalPnl = filteredLifoRows.reduce((acc: number, r: any) => acc + Number(r.pnl || 0), 0);
+                          const totalEntryVal = filteredLifoRows.reduce((acc: number, r: any) => acc + Number(r.entry_value || 0), 0);
+                          const weightedReturnPct = totalEntryVal > 0 ? (totalPnl / totalEntryVal) * 100 : 0;
+                          const avgHoldingDays =
+                            filteredLifoRows.length > 0
+                              ? filteredLifoRows.reduce((acc: number, r: any) => acc + Number(r.holding_days || 0), 0) / filteredLifoRows.length
+                              : null;
+
+                          return (
+                            <Box>
+                              {/* LIFO Settlement Summary Strip */}
+                              {allLifoRows.length > 0 && (
+                                <Box
+                                  sx={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    flexWrap: 'wrap',
+                                    gap: 1.5,
+                                    mb: 1.25,
+                                    px: 1.5,
+                                    py: 1,
+                                    borderRadius: 1.5,
+                                    bgcolor: 'rgba(22, 24, 36, 0.9)',
+                                    border: '1px solid #2a2e43',
+                                  }}
+                                >
+                                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 2.5, flexWrap: 'wrap' }}>
+                                    <Box>
+                                      <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: 11, fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                                        LIFO Realized P&amp;L
+                                      </Typography>
+                                      <Typography
+                                        variant="subtitle2"
+                                        sx={{
+                                          fontWeight: 800,
+                                          fontSize: 16,
+                                          color: totalPnl >= 0 ? '#10b981' : '#ef4444',
+                                        }}
+                                      >
+                                        {fmtSignedCurrency(totalPnl)}
+                                      </Typography>
+                                    </Box>
+                                    <Box>
+                                      <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: 11, fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                                        Settled Lots
+                                      </Typography>
+                                      <Typography variant="subtitle2" sx={{ fontWeight: 700, fontSize: 14.5, color: '#f8fafc' }}>
+                                        {totalMatchedLots}L <span style={{ color: '#94a3b8', fontWeight: 500, fontSize: 12 }}>({totalMatchedQty.toLocaleString('en-IN')})</span>
+                                      </Typography>
+                                    </Box>
+                                    <Box>
+                                      <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: 11, fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                                        Return %age
+                                      </Typography>
+                                      <Typography
+                                        variant="subtitle2"
+                                        sx={{
+                                          fontWeight: 700,
+                                          fontSize: 14.5,
+                                          color: weightedReturnPct >= 0 ? '#10b981' : '#ef4444',
+                                        }}
+                                      >
+                                        {weightedReturnPct >= 0 ? '+' : ''}{weightedReturnPct.toFixed(2)}%
+                                      </Typography>
+                                    </Box>
+                                    {avgHoldingDays != null && (
+                                      <Box>
+                                        <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: 11, fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                                          Avg Holding
+                                        </Typography>
+                                        <Typography variant="subtitle2" sx={{ fontWeight: 700, fontSize: 14.5, color: '#cbd5e1' }}>
+                                          {avgHoldingDays.toFixed(1)}d
+                                        </Typography>
+                                      </Box>
+                                    )}
+                                  </Box>
+                                  {lifoSum.unsettled_qty > 0 && (
+                                    <Chip
+                                      label={`Open Unsettled: ${lifoSum.unsettled_lots}L ${lifoSum.unsettled_side || ''}`}
+                                      size="small"
+                                      sx={{
+                                        height: 24,
+                                        fontSize: 11.5,
+                                        fontWeight: 700,
+                                        bgcolor: 'rgba(245, 158, 11, 0.14)',
+                                        color: '#f59e0b',
+                                        border: '1px solid rgba(245, 158, 11, 0.3)',
+                                      }}
+                                    />
+                                  )}
+                                </Box>
                               )}
-                            </TableBody>
-                          </Table>
-                        )}
+
+                              {/* Square-off Date Filter Chips when multiple settlement dates exist */}
+                              {closeDates.length > 1 && (
+                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mb: 1 }}>
+                                  <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: 11.5, fontWeight: 600, mr: 0.5 }}>
+                                    Square-off Date:
+                                  </Typography>
+                                  <Chip
+                                    label={`All (${allLifoRows.length})`}
+                                    size="small"
+                                    clickable
+                                    onClick={() => setLifoCloseDateFilter('ALL')}
+                                    sx={{
+                                      height: 22,
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      bgcolor: lifoCloseDateFilter === 'ALL' ? '#2962ff' : 'rgba(255,255,255,0.06)',
+                                      color: lifoCloseDateFilter === 'ALL' ? '#fff' : '#94a3b8',
+                                    }}
+                                  />
+                                  {closeDates.map((cd: any) => (
+                                    <Chip
+                                      key={cd.date}
+                                      label={`${fmtDate(cd.date)} (${cd.lots}L)`}
+                                      size="small"
+                                      clickable
+                                      onClick={() => setLifoCloseDateFilter(cd.date)}
+                                      sx={{
+                                        height: 22,
+                                        fontSize: 11,
+                                        fontWeight: 700,
+                                        bgcolor: lifoCloseDateFilter === cd.date ? '#2962ff' : 'rgba(255,255,255,0.06)',
+                                        color: lifoCloseDateFilter === cd.date ? '#fff' : '#cbd5e1',
+                                      }}
+                                    />
+                                  ))}
+                                </Box>
+                              )}
+
+                              <Table size="small" stickyHeader>
+                                <TableHead>
+                                  <TableRow>
+                                    {['Buy Date', 'Sell Date', 'Matched Qty', 'Buy Price', 'Sell Price', 'Holding Days', 'Return %age', 'P&L', 'Status'].map((h) => (
+                                      <TableCell
+                                        key={h}
+                                        align={h === 'Buy Price' || h === 'Sell Price' || h === 'P&L' || h === 'Return %age' ? 'right' : 'left'}
+                                        sx={{
+                                          bgcolor: '#161824',
+                                          fontSize: 12,
+                                          fontWeight: 700,
+                                          color: 'text.secondary',
+                                          py: 1,
+                                          px: 1,
+                                          whiteSpace: 'nowrap',
+                                        }}
+                                      >
+                                        {h}
+                                      </TableCell>
+                                    ))}
+                                  </TableRow>
+                                </TableHead>
+                                <TableBody>
+                                  {filteredLifoRows.map((r: any, idx: number) => {
+                                    const isFully = r.comment === 'Fully Settled';
+                                    const isPartial = r.comment === 'Partially Settled';
+                                    const borderCol = isFully ? '#10b981' : isPartial ? '#f59e0b' : '#ef4444';
+                                    const retPct = Number(r.return_pct || 0);
+                                    const pnlVal = Number(r.pnl || 0);
+
+                                    return (
+                                      <TableRow
+                                        key={idx}
+                                        hover
+                                        sx={{
+                                          borderLeft: `3px solid ${borderCol}`,
+                                        }}
+                                      >
+                                        <TableCell sx={{ fontSize: 12.8, fontWeight: 600, py: 0.9, px: 1, whiteSpace: 'nowrap' }}>
+                                          {fmtDate(r.buy_date)}
+                                        </TableCell>
+                                        <TableCell sx={{ fontSize: 12.8, fontWeight: 600, py: 0.9, px: 1, whiteSpace: 'nowrap' }}>
+                                          {fmtDate(r.sell_date)}
+                                        </TableCell>
+                                        <TableCell sx={{ fontSize: 12.8, fontWeight: 700, py: 0.9, px: 1, whiteSpace: 'nowrap' }}>
+                                          {r.matched_lots}L{' '}
+                                          <span style={{ color: '#94a3b8', fontWeight: 500, fontSize: 11.5 }}>
+                                            ({r.matched_qty})
+                                          </span>
+                                        </TableCell>
+                                        <TableCell align="right" sx={{ fontSize: 12.8, py: 0.9, px: 1, whiteSpace: 'nowrap' }}>
+                                          ₹{Number(r.buy_price || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                        </TableCell>
+                                        <TableCell align="right" sx={{ fontSize: 12.8, py: 0.9, px: 1, whiteSpace: 'nowrap' }}>
+                                          ₹{Number(r.sell_price || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                        </TableCell>
+                                        <TableCell sx={{ fontSize: 12.8, py: 0.9, px: 1, whiteSpace: 'nowrap' }}>
+                                          {r.holding_days != null ? `${r.holding_days}d` : '—'}
+                                        </TableCell>
+                                        <TableCell
+                                          align="right"
+                                          sx={{
+                                            fontSize: 12.8,
+                                            fontWeight: 700,
+                                            py: 0.9,
+                                            px: 1,
+                                            whiteSpace: 'nowrap',
+                                            color: retPct >= 0 ? '#10b981' : '#ef4444',
+                                          }}
+                                        >
+                                          {retPct >= 0 ? '+' : ''}{retPct.toFixed(2)}%
+                                        </TableCell>
+                                        <TableCell
+                                          align="right"
+                                          sx={{
+                                            fontSize: 12.8,
+                                            fontWeight: 700,
+                                            py: 0.9,
+                                            px: 1,
+                                            whiteSpace: 'nowrap',
+                                            color: pnlVal >= 0 ? '#10b981' : '#ef4444',
+                                          }}
+                                        >
+                                          <Tooltip title={`Exact P&L: ${fmtSignedCurrency(pnlVal, 2)} (${r.position_type})`} arrow>
+                                            <span>{fmtSignedCurrency(pnlVal)}</span>
+                                          </Tooltip>
+                                        </TableCell>
+                                        <TableCell sx={{ py: 0.9, px: 1, whiteSpace: 'nowrap' }}>
+                                          <Chip
+                                            label={r.comment}
+                                            size="small"
+                                            sx={{
+                                              height: 22,
+                                              bgcolor: isFully ? '#10b98122' : isPartial ? '#f59e0b22' : '#ef444422',
+                                              color: borderCol,
+                                              fontSize: 10.5,
+                                              fontWeight: 700,
+                                            }}
+                                          />
+                                        </TableCell>
+                                      </TableRow>
+                                    );
+                                  })}
+
+                                  {filteredLifoRows.length > 0 && (
+                                    <TableRow sx={{ bgcolor: 'rgba(41, 98, 255, 0.08)' }}>
+                                      <TableCell colSpan={2} sx={{ fontSize: 12.8, fontWeight: 800, py: 1, px: 1, color: '#f8fafc' }}>
+                                        Total ({filteredLifoRows.length} {filteredLifoRows.length === 1 ? 'match' : 'matches'})
+                                      </TableCell>
+                                      <TableCell sx={{ fontSize: 12.8, fontWeight: 800, py: 1, px: 1, whiteSpace: 'nowrap', color: '#f8fafc' }}>
+                                        {totalMatchedLots}L{' '}
+                                        <span style={{ color: '#94a3b8', fontWeight: 500, fontSize: 11.5 }}>
+                                          ({totalMatchedQty.toLocaleString('en-IN')})
+                                        </span>
+                                      </TableCell>
+                                      <TableCell colSpan={2} />
+                                      <TableCell sx={{ fontSize: 12.8, fontWeight: 700, py: 1, px: 1, color: '#cbd5e1' }}>
+                                        {avgHoldingDays != null ? `${avgHoldingDays.toFixed(1)}d` : '—'}
+                                      </TableCell>
+                                      <TableCell
+                                        align="right"
+                                        sx={{
+                                          fontSize: 12.8,
+                                          fontWeight: 800,
+                                          py: 1,
+                                          px: 1,
+                                          whiteSpace: 'nowrap',
+                                          color: weightedReturnPct >= 0 ? '#10b981' : '#ef4444',
+                                        }}
+                                      >
+                                        {weightedReturnPct >= 0 ? '+' : ''}{weightedReturnPct.toFixed(2)}%
+                                      </TableCell>
+                                      <TableCell
+                                        align="right"
+                                        sx={{
+                                          fontSize: 13.5,
+                                          fontWeight: 800,
+                                          py: 1,
+                                          px: 1,
+                                          whiteSpace: 'nowrap',
+                                          color: totalPnl >= 0 ? '#10b981' : '#ef4444',
+                                        }}
+                                      >
+                                        {fmtSignedCurrency(totalPnl)}
+                                      </TableCell>
+                                      <TableCell />
+                                    </TableRow>
+                                  )}
+
+                                  {filteredLifoRows.length === 0 && (
+                                    <TableRow>
+                                      <TableCell colSpan={9} align="center" sx={{ py: 4, fontSize: 14.5, color: 'text.secondary' }}>
+                                        No LIFO settled trades yet for {selectedSymbol}.
+                                      </TableCell>
+                                    </TableRow>
+                                  )}
+                                </TableBody>
+                              </Table>
+                            </Box>
+                          );
+                        })()}
                       </Box>
                     </CardContent>
                   </Card>
@@ -1869,6 +2141,667 @@ const FOTrading: React.FC<FOTradingProps> = ({ showToast }) => {
               </Grid>
             </>
           ) : null}
+        </CardContent>
+      </Card>
+
+      {/* ─── SPREAD DAILY CLOSING NET CREDIT TREND ANALYSIS (12 MONTHS) ────────── */}
+      <Card
+        sx={{
+          mt: 3,
+          background: 'rgba(22, 24, 36, 0.85)',
+          border: '1px solid #2a2e43',
+          borderRadius: 2.5,
+        }}
+      >
+        <CardContent sx={{ p: 2.5 }}>
+          <Box
+            sx={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 2,
+              mb: 2.5,
+            }}
+          >
+            <Box>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                <TrendingUpIcon sx={{ color: '#38bdf8', fontSize: 28 }} />
+                <Typography variant="h6" sx={{ fontWeight: 800, fontSize: 20.8 }}>
+                  12-Month Spread Net Credit Trend (Daily Closing Price Basis)
+                </Typography>
+              </Box>
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.4, fontSize: 14.5 }}>
+                Plots Daily Net Credit = <strong>Sell Strike Closing Price − Buy Strike Closing Price</strong> over the last 12 months for each active spread position.
+              </Typography>
+            </Box>
+
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+              <Chip
+                label={showLegLines ? 'Showing: Net Credit + Individual Leg Closes' : 'Overlay Sell & Buy Leg Closes'}
+                clickable
+                onClick={() => setShowLegLines((prev) => !prev)}
+                sx={{
+                  height: 32,
+                  fontWeight: 700,
+                  fontSize: 13.5,
+                  bgcolor: showLegLines ? 'rgba(16, 185, 129, 0.2)' : 'rgba(15, 23, 42, 0.7)',
+                  color: showLegLines ? '#10b981' : '#94a3b8',
+                  border: showLegLines ? '1px solid #10b981' : '1px solid #2a2e43',
+                }}
+              />
+              <Button
+                variant="outlined"
+                size="small"
+                startIcon={spreadTrendsLoading ? <CircularProgress size={14} color="inherit" /> : <SyncIcon />}
+                disabled={spreadTrendsLoading}
+                onClick={() => loadSpreadTrends(true)}
+                sx={{ borderRadius: 2, fontWeight: 700, borderColor: '#2a2e43', color: '#cbd5e1' }}
+              >
+                Refresh Daily Closes
+              </Button>
+            </Box>
+          </Box>
+
+          {/* Position Filter Pills */}
+          <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mb: 3 }}>
+            {[
+              { id: 'ALL', label: 'Both Charts (PE Combined + CE Separate)' },
+              { id: 'PE', label: '1) PE Chart Only (DEC 2026 PE + MAR 2027 PE)' },
+              { id: 'CE', label: '2) CE Chart Only (DEC 2027 CE)' },
+            ].map((tab) => (
+              <Chip
+                key={tab.id}
+                label={tab.label}
+                clickable
+                onClick={() => setSelectedSpreadId(tab.id)}
+                sx={{
+                  height: 32,
+                  fontWeight: 800,
+                  fontSize: 14,
+                  bgcolor: selectedSpreadId === tab.id ? '#2962ff' : 'rgba(15, 23, 42, 0.75)',
+                  color: selectedSpreadId === tab.id ? '#fff' : '#e2e8f0',
+                  border: '1px solid #2a2e43',
+                }}
+              />
+            ))}
+          </Box>
+
+          {spreadTrendsLoading && spreadTrends.length === 0 ? (
+            <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 280 }}>
+              <CircularProgress />
+            </Box>
+          ) : (
+            <Grid container spacing={3}>
+              {/* ── CHART 1: COMBINED PE SPREADS (DEC 2026 Net PE & MAR 2027 Net PE) ── */}
+              {(selectedSpreadId === 'ALL' || selectedSpreadId === 'PE') &&
+                (() => {
+                  const peSpreads = spreadTrends.filter((s: any) => s.option_type === 'PE');
+                  if (peSpreads.length === 0) return null;
+
+                  const peColors = ['#38bdf8', '#10b981', '#a78bfa'];
+                  const dateMap: Record<string, any> = {};
+                  peSpreads.forEach((sp: any) => {
+                    (sp.daily_series || []).forEach((d: any) => {
+                      if (!dateMap[d.date]) {
+                        dateMap[d.date] = { date: d.date };
+                      }
+                      dateMap[d.date][`net_pts_${sp.spread_id}`] = d.net_credit_pts;
+                      dateMap[d.date][`net_val_${sp.spread_id}`] = d.net_credit_val;
+                      dateMap[d.date][`sell_close_${sp.spread_id}`] = d.sell_close;
+                      dateMap[d.date][`buy_close_${sp.spread_id}`] = d.buy_close;
+                    });
+                  });
+                  const combinedPeSeries = Object.keys(dateMap)
+                    .sort()
+                    .map((k) => dateMap[k]);
+
+                  return (
+                    <Grid size={{ xs: 12 }}>
+                      <Card
+                        sx={{
+                          background: 'rgba(15, 23, 42, 0.65)',
+                          border: '1px solid rgba(56, 189, 248, 0.35)',
+                          borderRadius: 2.5,
+                        }}
+                      >
+                        <CardContent sx={{ p: 2.5 }}>
+                          {/* Combined PE Header & Summary Cards */}
+                          <Box
+                            sx={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'flex-start',
+                              flexWrap: 'wrap',
+                              gap: 2,
+                              mb: 2,
+                              pb: 1.5,
+                              borderBottom: '1px solid #2a2e43',
+                            }}
+                          >
+                            <Box>
+                              <Typography variant="h6" sx={{ fontWeight: 800, color: '#38bdf8', fontSize: 19.5, mb: 1 }}>
+                                1) {peSpreads.map((s: any) => `${s.expiry_label} Net PE`).join(' & ')} — Daily Net Closing Price Trend
+                              </Typography>
+                              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+                                {peSpreads.map((sp: any, i: number) => {
+                                  const col = peColors[i % peColors.length];
+                                  return (
+                                    <Box
+                                      key={sp.spread_id}
+                                      sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}
+                                    >
+                                      <Chip
+                                        label={`${sp.title} (${sp.lots}L)`}
+                                        size="small"
+                                        sx={{
+                                          bgcolor: `${col}22`,
+                                          color: col,
+                                          fontWeight: 800,
+                                          fontSize: 12.5,
+                                          border: `1px solid ${col}55`,
+                                        }}
+                                      />
+                                      <Typography variant="body2" sx={{ color: '#fca5a5', fontWeight: 700, fontSize: 13.5 }}>
+                                        Sell: {sp.sell_symbol} (Avg: ₹{sp.entry_sell_avg.toLocaleString('en-IN')} | Close: ₹{sp.latest_sell_close.toLocaleString('en-IN')})
+                                      </Typography>
+                                      <Typography variant="body2" sx={{ color: '#86efac', fontWeight: 700, fontSize: 13.5 }}>
+                                        Buy: {sp.buy_symbol} (Avg: ₹{sp.entry_buy_avg.toLocaleString('en-IN')} | Close: ₹{sp.latest_buy_close.toLocaleString('en-IN')})
+                                      </Typography>
+                                    </Box>
+                                  );
+                                })}
+                              </Box>
+                            </Box>
+
+                            {/* Per-PE Spread Summary Badges */}
+                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+                              {peSpreads.map((sp: any, i: number) => {
+                                const col = peColors[i % peColors.length];
+                                const diffFromEntry = Number((sp.entry_net_credit_pts - sp.latest_net_credit_pts).toFixed(2));
+                                const isProfit = diffFromEntry >= 0;
+                                return (
+                                  <Box
+                                    key={sp.spread_id}
+                                    sx={{
+                                      px: 1.5,
+                                      py: 0.85,
+                                      borderRadius: 1.5,
+                                      bgcolor: 'rgba(22, 24, 36, 0.92)',
+                                      border: `1px solid ${col}55`,
+                                    }}
+                                  >
+                                    <Typography
+                                      variant="caption"
+                                      sx={{ color: col, display: 'block', fontSize: 11.5, fontWeight: 800 }}
+                                    >
+                                      {sp.title} ({sp.lots}L)
+                                    </Typography>
+                                    <Typography sx={{ fontWeight: 800, color: '#f8fafc', fontSize: 14.5 }}>
+                                      Entry: ₹{sp.entry_net_credit_pts}/pt → Close: ₹{sp.latest_net_credit_pts}/pt
+                                    </Typography>
+                                    <Typography
+                                      variant="caption"
+                                      sx={{
+                                        color: isProfit ? '#10b981' : '#ef4444',
+                                        fontWeight: 700,
+                                        fontSize: 12,
+                                        display: 'block',
+                                      }}
+                                    >
+                                      Decay/Gain: {isProfit ? '+' : ''}₹{diffFromEntry}/pt • 12M: ₹{sp.min_net_credit_pts}–₹{sp.max_net_credit_pts}
+                                    </Typography>
+                                  </Box>
+                                );
+                              })}
+                            </Box>
+                          </Box>
+
+                          {/* Combined PE Line Graph */}
+                          <ResponsiveContainer width="100%" height={360}>
+                            <LineChart
+                              data={combinedPeSeries}
+                              margin={{ top: 16, right: 28, left: 10, bottom: 12 }}
+                            >
+                              <CartesianGrid strokeDasharray="3 3" stroke="#2a2e43" />
+                              <XAxis
+                                dataKey="date"
+                                minTickGap={28}
+                                tickFormatter={(v) => {
+                                  const parts = String(v).split('-');
+                                  return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0].slice(2)}` : v;
+                                }}
+                                tick={{ fill: '#94a3b8', fontSize: 12.5 }}
+                              />
+                              <YAxis
+                                domain={['auto', 'auto']}
+                                tick={{ fill: '#94a3b8', fontSize: 12.5 }}
+                                tickFormatter={(v) => `₹${v}`}
+                                label={{
+                                  value: 'PE Net Credit Close (₹/pt)',
+                                  angle: -90,
+                                  position: 'insideLeft',
+                                  style: { fill: '#94a3b8', fontSize: 13 },
+                                }}
+                              />
+                              {peSpreads.map((sp: any, i: number) => {
+                                const col = peColors[i % peColors.length];
+                                return (
+                                  <ReferenceLine
+                                    key={`ref-${sp.spread_id}`}
+                                    y={sp.entry_net_credit_pts}
+                                    stroke={col}
+                                    strokeWidth={1.5}
+                                    strokeDasharray="6 4"
+                                    label={{
+                                      value: `${sp.expiry_label} Entry: ₹${sp.entry_net_credit_pts}`,
+                                      position: i === 0 ? 'insideBottomRight' : 'insideTopRight',
+                                      fill: col,
+                                      fontSize: 12,
+                                      fontWeight: 700,
+                                    }}
+                                  />
+                                );
+                              })}
+                              <RechartsTooltip
+                                content={({ active, payload }) => {
+                                  if (!active || !payload || !payload.length) return null;
+                                  const d = payload[0].payload;
+                                  const dateDash = fmtDate(d.date).replace(/\//g, '-');
+
+                                  const validItems = peSpreads
+                                    .map((sp: any, i: number) => {
+                                      const rawPts = d[`net_pts_${sp.spread_id}`];
+                                      if (rawPts == null) return null;
+                                      const intVal = Math.trunc(Number(rawPts));
+                                      return {
+                                        spread_id: sp.spread_id,
+                                        title: sp.title,
+                                        color: peColors[i % peColors.length],
+                                        val: intVal,
+                                      };
+                                    })
+                                    .filter(Boolean) as {
+                                    spread_id: string;
+                                    title: string;
+                                    color: string;
+                                    val: number;
+                                  }[];
+
+                                  const delta =
+                                    validItems.length >= 2
+                                      ? validItems[0].val - validItems[1].val
+                                      : null;
+
+                                  return (
+                                    <Box
+                                      sx={{
+                                        background: '#161824',
+                                        border: '1px solid #2a2e43',
+                                        borderRadius: 2,
+                                        p: 1.5,
+                                        boxShadow: '0 8px 24px rgba(0,0,0,0.65)',
+                                        minWidth: 220,
+                                      }}
+                                    >
+                                      <Typography sx={{ fontWeight: 800, color: '#f8fafc', fontSize: 14, mb: 0.6 }}>
+                                        Date : {dateDash}
+                                      </Typography>
+                                      {validItems.map((item) => (
+                                        <Typography
+                                          key={item.spread_id}
+                                          sx={{ fontWeight: 700, color: item.color, fontSize: 14, mb: 0.4 }}
+                                        >
+                                          {item.title} Net Close : {item.val.toLocaleString('en-IN')}
+                                        </Typography>
+                                      ))}
+                                      {delta !== null && (
+                                        <Typography
+                                          sx={{
+                                            fontWeight: 800,
+                                            color: '#f59e0b',
+                                            fontSize: 14,
+                                            mt: 0.4,
+                                            pt: 0.4,
+                                            borderTop: '1px solid #2a2e43',
+                                          }}
+                                        >
+                                          Delta : {delta.toLocaleString('en-IN')}
+                                        </Typography>
+                                      )}
+                                    </Box>
+                                  );
+                                }}
+                              />
+                              <Legend wrapperStyle={{ fontSize: 13.5, paddingTop: 8 }} />
+                              {peSpreads.map((sp: any, i: number) => {
+                                const col = peColors[i % peColors.length];
+                                return (
+                                  <Line
+                                    key={sp.spread_id}
+                                    type="monotone"
+                                    dataKey={`net_pts_${sp.spread_id}`}
+                                    name={`${sp.expiry_label} Net PE (${sp.sell_symbol} − ${sp.buy_symbol})`}
+                                    stroke={col}
+                                    strokeWidth={2.6}
+                                    dot={false}
+                                    connectNulls={true}
+                                    activeDot={{ r: 5 }}
+                                    isAnimationActive={false}
+                                  />
+                                );
+                              })}
+                              {showLegLines &&
+                                peSpreads.map((sp: any, i: number) => {
+                                  const col = peColors[i % peColors.length];
+                                  return (
+                                    <React.Fragment key={`legs-${sp.spread_id}`}>
+                                      <Line
+                                        type="monotone"
+                                        dataKey={`sell_close_${sp.spread_id}`}
+                                        name={`${sp.expiry_label} Sell (${sp.sell_symbol})`}
+                                        stroke={col}
+                                        strokeWidth={1.4}
+                                        strokeDasharray="4 3"
+                                        dot={false}
+                                        connectNulls={true}
+                                        isAnimationActive={false}
+                                      />
+                                      <Line
+                                        type="monotone"
+                                        dataKey={`buy_close_${sp.spread_id}`}
+                                        name={`${sp.expiry_label} Buy (${sp.buy_symbol})`}
+                                        stroke={col}
+                                        strokeWidth={1.4}
+                                        strokeDasharray="2 3"
+                                        dot={false}
+                                        connectNulls={true}
+                                        isAnimationActive={false}
+                                      />
+                                    </React.Fragment>
+                                  );
+                                })}
+                            </LineChart>
+                          </ResponsiveContainer>
+                        </CardContent>
+                      </Card>
+                    </Grid>
+                  );
+                })()}
+
+              {/* ── CHART 2: SEPARATE CE SPREAD (DEC 2027 Net CE) ── */}
+              {(selectedSpreadId === 'ALL' || selectedSpreadId === 'CE') &&
+                spreadTrends
+                  .filter((sp: any) => sp.option_type === 'CE')
+                  .map((sp: any) => {
+                    const lineColor = '#f472b6';
+                    const borderTint = 'rgba(244, 114, 182, 0.35)';
+                    const diffFromEntry = Number((sp.entry_net_credit_pts - sp.latest_net_credit_pts).toFixed(2));
+                    const isProfit = diffFromEntry >= 0;
+
+                    return (
+                      <Grid size={{ xs: 12 }} key={sp.spread_id}>
+                        <Card
+                          sx={{
+                            background: 'rgba(15, 23, 42, 0.65)',
+                            border: `1px solid ${borderTint}`,
+                            borderRadius: 2.5,
+                          }}
+                        >
+                          <CardContent sx={{ p: 2.5 }}>
+                            {/* Position Header & KPIs */}
+                            <Box
+                              sx={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                flexWrap: 'wrap',
+                                gap: 1.5,
+                                mb: 2,
+                                pb: 1.5,
+                                borderBottom: '1px solid #2a2e43',
+                              }}
+                            >
+                              <Box>
+                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.2, flexWrap: 'wrap' }}>
+                                  <Typography variant="h6" sx={{ fontWeight: 800, color: lineColor, fontSize: 19.5 }}>
+                                    2) {sp.expiry_label} Net CE — Daily Net Closing Price Trend
+                                  </Typography>
+                                  <Chip
+                                    label={`${sp.lots} Lots`}
+                                    size="small"
+                                    sx={{
+                                      bgcolor: 'rgba(41, 98, 255, 0.18)',
+                                      color: '#93c5fd',
+                                      fontWeight: 800,
+                                      fontSize: 13,
+                                    }}
+                                  />
+                                  <Chip
+                                    label={`${sp.trading_days} Trading Days (${fmtDate(sp.first_date)} → ${fmtDate(sp.latest_date)})`}
+                                    size="small"
+                                    sx={{
+                                      bgcolor: 'rgba(148, 163, 184, 0.14)',
+                                      color: '#cbd5e1',
+                                      fontWeight: 700,
+                                      fontSize: 12.5,
+                                    }}
+                                  />
+                                </Box>
+
+                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, mt: 0.75, flexWrap: 'wrap' }}>
+                                  <Typography variant="body2" sx={{ color: '#fca5a5', fontWeight: 700, fontSize: 14.5 }}>
+                                    Sell Leg: {sp.sell_symbol} (Avg Entry: ₹{sp.entry_sell_avg.toLocaleString('en-IN')} | Latest Close: ₹{sp.latest_sell_close.toLocaleString('en-IN')})
+                                  </Typography>
+                                  <Typography variant="body2" sx={{ color: '#86efac', fontWeight: 700, fontSize: 14.5 }}>
+                                    Buy Leg: {sp.buy_symbol} (Avg Entry: ₹{sp.entry_buy_avg.toLocaleString('en-IN')} | Latest Close: ₹{sp.latest_buy_close.toLocaleString('en-IN')})
+                                  </Typography>
+                                </Box>
+                              </Box>
+
+                              {/* Summary Metric Pills */}
+                              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap' }}>
+                                <Box
+                                  sx={{
+                                    px: 1.5,
+                                    py: 0.75,
+                                    borderRadius: 1.5,
+                                    bgcolor: 'rgba(22, 24, 36, 0.9)',
+                                    border: '1px solid #2a2e43',
+                                  }}
+                                >
+                                  <Typography variant="caption" sx={{ color: '#94a3b8', display: 'block', fontSize: 11, fontWeight: 700 }}>
+                                    ENTRY NET CREDIT
+                                  </Typography>
+                                  <Typography sx={{ fontWeight: 800, color: '#f59e0b', fontSize: 16 }}>
+                                    ₹{sp.entry_net_credit_pts.toLocaleString('en-IN')}/pt
+                                  </Typography>
+                                </Box>
+
+                                <Box
+                                  sx={{
+                                    px: 1.5,
+                                    py: 0.75,
+                                    borderRadius: 1.5,
+                                    bgcolor: 'rgba(22, 24, 36, 0.9)',
+                                    border: '1px solid #2a2e43',
+                                  }}
+                                >
+                                  <Typography variant="caption" sx={{ color: '#94a3b8', display: 'block', fontSize: 11, fontWeight: 700 }}>
+                                    LATEST NET CLOSE
+                                  </Typography>
+                                  <Typography sx={{ fontWeight: 800, color: lineColor, fontSize: 16 }}>
+                                    ₹{sp.latest_net_credit_pts.toLocaleString('en-IN')}/pt
+                                  </Typography>
+                                </Box>
+
+                                <Box
+                                  sx={{
+                                    px: 1.5,
+                                    py: 0.75,
+                                    borderRadius: 1.5,
+                                    bgcolor: 'rgba(22, 24, 36, 0.9)',
+                                    border: '1px solid #2a2e43',
+                                  }}
+                                >
+                                  <Typography variant="caption" sx={{ color: '#94a3b8', display: 'block', fontSize: 11, fontWeight: 700 }}>
+                                    NET DECAY / GAIN
+                                  </Typography>
+                                  <Typography sx={{ fontWeight: 800, color: isProfit ? '#10b981' : '#ef4444', fontSize: 16 }}>
+                                    {isProfit ? '+' : ''}₹{diffFromEntry.toLocaleString('en-IN')}/pt
+                                  </Typography>
+                                </Box>
+
+                                <Box
+                                  sx={{
+                                    px: 1.5,
+                                    py: 0.75,
+                                    borderRadius: 1.5,
+                                    bgcolor: 'rgba(22, 24, 36, 0.9)',
+                                    border: '1px solid #2a2e43',
+                                  }}
+                                >
+                                  <Typography variant="caption" sx={{ color: '#94a3b8', display: 'block', fontSize: 11, fontWeight: 700 }}>
+                                    12M NET CLOSE RANGE
+                                  </Typography>
+                                  <Typography sx={{ fontWeight: 700, color: '#e2e8f0', fontSize: 15 }}>
+                                    ₹{sp.min_net_credit_pts} – ₹{sp.max_net_credit_pts}
+                                  </Typography>
+                                </Box>
+                              </Box>
+                            </Box>
+
+                            {/* Line Graph */}
+                            <ResponsiveContainer width="100%" height={330}>
+                              <LineChart
+                                data={sp.daily_series}
+                                margin={{ top: 16, right: 28, left: 10, bottom: 12 }}
+                              >
+                                <CartesianGrid strokeDasharray="3 3" stroke="#2a2e43" />
+                                <XAxis
+                                  dataKey="date"
+                                  minTickGap={28}
+                                  tickFormatter={(v) => {
+                                    const parts = String(v).split('-');
+                                    return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0].slice(2)}` : v;
+                                  }}
+                                  tick={{ fill: '#94a3b8', fontSize: 12.5 }}
+                                />
+                                <YAxis
+                                  domain={['auto', 'auto']}
+                                  tick={{ fill: '#94a3b8', fontSize: 12.5 }}
+                                  tickFormatter={(v) => `₹${v}`}
+                                  label={{
+                                    value: 'CE Net Credit Close (₹/pt)',
+                                    angle: -90,
+                                    position: 'insideLeft',
+                                    style: { fill: '#94a3b8', fontSize: 13 },
+                                  }}
+                                />
+                                <ReferenceLine
+                                  y={sp.entry_net_credit_pts}
+                                  stroke="#f59e0b"
+                                  strokeWidth={1.8}
+                                  strokeDasharray="6 4"
+                                  label={{
+                                    value: `Entry Net Avg: ₹${sp.entry_net_credit_pts}`,
+                                    position: 'insideTopRight',
+                                    fill: '#f59e0b',
+                                    fontSize: 12.5,
+                                    fontWeight: 700,
+                                  }}
+                                />
+                                <RechartsTooltip
+                                  content={({ active, payload }) => {
+                                    if (!active || !payload || !payload.length) return null;
+                                    const d = payload[0].payload;
+                                    const dayDiff = Number((sp.entry_net_credit_pts - d.net_credit_pts).toFixed(2));
+                                    return (
+                                      <Box
+                                        sx={{
+                                          background: '#161824',
+                                          border: '1px solid #2a2e43',
+                                          borderRadius: 2,
+                                          p: 1.5,
+                                          boxShadow: '0 8px 24px rgba(0,0,0,0.65)',
+                                          minWidth: 250,
+                                        }}
+                                      >
+                                        <Typography sx={{ fontWeight: 800, color: '#f8fafc', fontSize: 14, mb: 0.75 }}>
+                                          Date: {fmtDate(d.date)}
+                                        </Typography>
+                                        <Typography sx={{ fontWeight: 800, color: lineColor, fontSize: 15, mb: 0.4 }}>
+                                          Net Credit (Close): ₹{Number(d.net_credit_pts).toLocaleString('en-IN')}/pt
+                                        </Typography>
+                                        <Typography variant="caption" sx={{ color: '#cbd5e1', display: 'block', mb: 0.8, fontSize: 12.5 }}>
+                                          Total Spread Close Value ({sp.lots}L): {fmtCurrency(d.net_credit_val)}
+                                        </Typography>
+                                        <Divider sx={{ my: 0.6, borderColor: '#2a2e43' }} />
+                                        <Typography variant="body2" sx={{ color: '#fca5a5', fontWeight: 600, fontSize: 13 }}>
+                                          Sell ({sp.sell_symbol}) Close: ₹{Number(d.sell_close).toLocaleString('en-IN')}
+                                        </Typography>
+                                        <Typography variant="body2" sx={{ color: '#86efac', fontWeight: 600, fontSize: 13 }}>
+                                          Buy ({sp.buy_symbol}) Close: ₹{Number(d.buy_close).toLocaleString('en-IN')}
+                                        </Typography>
+                                        <Divider sx={{ my: 0.6, borderColor: '#2a2e43' }} />
+                                        <Typography
+                                          variant="body2"
+                                          sx={{
+                                            color: dayDiff >= 0 ? '#10b981' : '#ef4444',
+                                            fontWeight: 700,
+                                            fontSize: 13,
+                                          }}
+                                        >
+                                          vs Entry (₹{sp.entry_net_credit_pts}): {dayDiff >= 0 ? '+' : ''}₹{dayDiff}/pt
+                                        </Typography>
+                                      </Box>
+                                    );
+                                  }}
+                                />
+                                <Legend wrapperStyle={{ fontSize: 13.5, paddingTop: 8 }} />
+                                <Line
+                                  type="monotone"
+                                  dataKey="net_credit_pts"
+                                  name={`${sp.expiry_label} Net CE (${sp.sell_symbol} − ${sp.buy_symbol})`}
+                                  stroke={lineColor}
+                                  strokeWidth={2.6}
+                                  dot={false}
+                                  activeDot={{ r: 5 }}
+                                  isAnimationActive={false}
+                                />
+                                {showLegLines && (
+                                  <>
+                                    <Line
+                                      type="monotone"
+                                      dataKey="sell_close"
+                                      name={`Sell Close (${sp.sell_symbol})`}
+                                      stroke="#ef4444"
+                                      strokeWidth={1.6}
+                                      strokeDasharray="4 3"
+                                      dot={false}
+                                      isAnimationActive={false}
+                                    />
+                                    <Line
+                                      type="monotone"
+                                      dataKey="buy_close"
+                                      name={`Buy Close (${sp.buy_symbol})`}
+                                      stroke="#10b981"
+                                      strokeWidth={1.6}
+                                      strokeDasharray="4 3"
+                                      dot={false}
+                                      isAnimationActive={false}
+                                    />
+                                  </>
+                                )}
+                              </LineChart>
+                            </ResponsiveContainer>
+                          </CardContent>
+                        </Card>
+                      </Grid>
+                    );
+                  })}
+            </Grid>
+          )}
         </CardContent>
       </Card>
     </Box>
