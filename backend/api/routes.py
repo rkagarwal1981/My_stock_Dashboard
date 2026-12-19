@@ -1035,6 +1035,349 @@ def get_stock_summary(scrip: str, current_user: User = Depends(get_current_user)
         }
     }
 
+
+@router.get("/stock-summary-overview")
+def get_stock_summary_overview(
+    broker: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Aggregated Stock Summary across all traded equity stocks till date.
+    Supports Broker and Date Range filtering.
+    LIFO settlement is computed on full broker history first so cost-basis matching
+    remains accurate when a date range filter is applied to realized sells & txns.
+    """
+    from datetime import date as date_cls
+
+    # Available brokers & global date bounds (unfiltered by broker/date for UI dropdowns)
+    all_tx_meta = _apply_analytics_filters(db.query(Transaction.broker, Transaction.transaction_date), Transaction).all()
+    all_hold_brokers = _apply_analytics_filters(db.query(Holding.broker), Holding).all()
+    brokers_available = sorted(
+        list(set([b for b, _ in all_tx_meta if b] + [b for (b,) in all_hold_brokers if b]))
+    )
+    all_dates = [d.date() for _, d in all_tx_meta if d is not None]
+    global_min_date = min(all_dates).isoformat() if all_dates else None
+    global_max_date = max(all_dates).isoformat() if all_dates else None
+
+    # Parse optional date filters
+    sd_filter = None
+    ed_filter = None
+    if start_date:
+        try:
+            sd_filter = date_cls.fromisoformat(start_date[:10])
+        except Exception:
+            sd_filter = None
+    if end_date:
+        try:
+            ed_filter = date_cls.fromisoformat(end_date[:10])
+        except Exception:
+            ed_filter = None
+    has_date_filter = (sd_filter is not None) or (ed_filter is not None)
+
+    # 1. Fetch broker-filtered transactions (full history for accurate LIFO)
+    tx_query = _apply_analytics_filters(db.query(Transaction), Transaction)
+    if broker and broker.lower() not in ("all", ""):
+        tx_query = tx_query.filter(Transaction.broker.ilike(broker))
+    txs = tx_query.all()
+
+    # 2. Fetch broker-filtered live holdings (for Active status, Current Value, Unrealized P&L)
+    hold_query = _apply_analytics_filters(db.query(Holding), Holding)
+    if broker and broker.lower() not in ("all", ""):
+        hold_query = hold_query.filter(Holding.broker.ilike(broker))
+    holdings = hold_query.all()
+
+    holding_map: Dict[str, dict] = {}
+    for h in holdings:
+        qty = float(h.quantity or 0.0)
+        if qty <= 0:
+            continue
+        scrip = h.script
+        avg_p = float(h.avg_price or 0.0)
+        ltp = float(h.ltp or 0.0)
+        invested = qty * avg_p
+        curr_val = float(h.current_value) if (h.current_value and float(h.current_value) > 0) else (qty * (ltp if ltp > 0 else avg_p))
+        unreal = curr_val - invested
+
+        if scrip not in holding_map:
+            holding_map[scrip] = {
+                "current_qty": 0.0,
+                "invested_value": 0.0,
+                "current_value": 0.0,
+                "unrealized_pnl": 0.0,
+                "ltp": 0.0,
+                "brokers": set(),
+            }
+        hm = holding_map[scrip]
+        hm["current_qty"] += qty
+        hm["invested_value"] += invested
+        hm["current_value"] += curr_val
+        hm["unrealized_pnl"] += unreal
+        if ltp > 0:
+            hm["ltp"] = ltp
+        if h.broker:
+            hm["brokers"].add(h.broker)
+
+    # 3. Compute LIFO settlement on full broker history, then aggregate settled rows within date range
+    #    and unsettled buys (for LIFO Unrealized P&L matching /api/stock-summary/{scrip})
+    settlement = compute_lifo_settlement(txs)
+    settled_map: Dict[str, dict] = {}
+    unsettled_buys_map: Dict[str, dict] = {}
+    for row in settlement:
+        if row.get("comment") == "Unsettled" and row.get("buy_date") is not None:
+            scrip = row["scrip"]
+            u_qty = float(row.get("qty") or 0.0)
+            u_price = float(row.get("price") or 0.0)
+            if u_qty > 0:
+                if scrip not in unsettled_buys_map:
+                    unsettled_buys_map[scrip] = {"qty": 0.0, "cost": 0.0}
+                unsettled_buys_map[scrip]["qty"] += u_qty
+                unsettled_buys_map[scrip]["cost"] += u_qty * u_price
+            continue
+
+        if row.get("pnl") is None or row.get("sell_date") is None:
+            continue
+        s_dt = row["sell_date"]
+        if isinstance(s_dt, str):
+            s_dt = datetime.fromisoformat(s_dt)
+        s_date = s_dt.date() if isinstance(s_dt, datetime) else s_dt
+
+        if sd_filter and s_date < sd_filter:
+            continue
+        if ed_filter and s_date > ed_filter:
+            continue
+
+        scrip = row["scrip"]
+        if scrip not in settled_map:
+            settled_map[scrip] = {
+                "realized_pnl": 0.0,
+                "settled_buy_cost": 0.0,
+                "settled_cycles": 0,
+                "win_cycles": 0,
+                "holding_days_sum": 0.0,
+                "holding_days_count": 0,
+                "brokers": set(),
+            }
+        sm = settled_map[scrip]
+        pnl_val = float(row["pnl"])
+        qty_val = float(row.get("qty") or row.get("sum_of_qty") or 0.0)
+        buy_p = float(row.get("price") or 0.0)
+
+        sm["realized_pnl"] += pnl_val
+        sm["settled_buy_cost"] += buy_p * qty_val
+        sm["settled_cycles"] += 1
+        if pnl_val > 0:
+            sm["win_cycles"] += 1
+        if row.get("holding_days") is not None:
+            sm["holding_days_sum"] += float(row["holding_days"])
+            sm["holding_days_count"] += 1
+        if row.get("broker"):
+            sm["brokers"].add(row["broker"])
+
+    # 4. Aggregate transaction counts & buy/sell volumes within date range
+    tx_map: Dict[str, dict] = {}
+    for t in txs:
+        if not t.transaction_date:
+            continue
+        t_date = t.transaction_date.date()
+        if sd_filter and t_date < sd_filter:
+            continue
+        if ed_filter and t_date > ed_filter:
+            continue
+
+        scrip = t.script
+        bs = (t.buy_sell or "").upper()
+        if bs not in ("BUY", "SELL"):
+            continue
+
+        if scrip not in tx_map:
+            tx_map[scrip] = {
+                "buy_sessions": set(),
+                "sell_sessions": set(),
+                "raw_buy_count": 0,
+                "raw_sell_count": 0,
+                "buy_value": 0.0,
+                "sell_value": 0.0,
+                "first_date": t_date,
+                "last_date": t_date,
+                "brokers": set(),
+            }
+        tm = tx_map[scrip]
+        val = float(t.quantity or 0.0) * float(t.price or 0.0)
+        session_key = (t.broker or "", t_date)
+        if bs == "BUY":
+            tm["buy_sessions"].add(session_key)
+            tm["raw_buy_count"] += 1
+            tm["buy_value"] += val
+        else:
+            tm["sell_sessions"].add(session_key)
+            tm["raw_sell_count"] += 1
+            tm["sell_value"] += val
+
+        if t_date < tm["first_date"]:
+            tm["first_date"] = t_date
+        if t_date > tm["last_date"]:
+            tm["last_date"] = t_date
+        if t.broker:
+            tm["brokers"].add(t.broker)
+
+    # 5. Build stock universe
+    if has_date_filter:
+        all_scrips = sorted(list(set(tx_map.keys()) | set(settled_map.keys())))
+    else:
+        all_scrips = sorted(list(set(tx_map.keys()) | set(settled_map.keys()) | set(holding_map.keys())))
+
+    stocks = []
+    tot_active = 0
+    tot_inactive = 0
+    tot_buy_txns = 0
+    tot_sell_txns = 0
+    tot_curr_val = 0.0
+    tot_inv_val = 0.0
+    tot_realized = 0.0
+    tot_settled_cost = 0.0
+    tot_unrealized = 0.0
+    profitable_stocks = 0
+    settled_stocks = 0
+
+    for scrip in all_scrips:
+        hm = holding_map.get(scrip)
+        sm = settled_map.get(scrip)
+        tm = tx_map.get(scrip)
+
+        is_active = hm is not None and hm["current_qty"] > 0
+        if is_active:
+            tot_active += 1
+        else:
+            tot_inactive += 1
+
+        if is_active:
+            ub = unsettled_buys_map.get(scrip)
+            if ub and ub["qty"] > 0:
+                # Match Stock Detail page (/api/stock-summary/{scrip}) LIFO Unrealized P&L
+                ltp_val = hm["ltp"] if hm["ltp"] > 0 else (hm["current_value"] / hm["current_qty"] if hm["current_qty"] > 0 else 0.0)
+                curr_qty = round(ub["qty"], 2)
+                inv_val = round(ub["cost"], 2)
+                curr_val = round(ub["qty"] * ltp_val, 2)
+                unreal_pnl = round(curr_val - inv_val, 2)
+            else:
+                # Fallback to broker live holding if no imported LIFO buy history exists (e.g. pre-2025 lots)
+                curr_qty = round(hm["current_qty"], 2)
+                inv_val = round(hm["invested_value"], 2)
+                curr_val = round(hm["current_value"], 2)
+                unreal_pnl = round(hm["unrealized_pnl"], 2)
+            unreal_pct = round((unreal_pnl / inv_val) * 100.0, 2) if inv_val > 0 else None
+        else:
+            curr_val = 0.0
+            inv_val = 0.0
+            curr_qty = 0.0
+            unreal_pnl = 0.0
+            unreal_pct = None
+
+        buy_txns = len(tm["buy_sessions"]) if tm else 0
+        sell_txns = len(tm["sell_sessions"]) if tm else 0
+        total_txns = buy_txns + sell_txns
+        raw_txns = (tm["raw_buy_count"] + tm["raw_sell_count"]) if tm else 0
+        buy_val = round(tm["buy_value"], 2) if tm else 0.0
+        sell_val = round(tm["sell_value"], 2) if tm else 0.0
+
+        real_pnl = round(sm["realized_pnl"], 2) if sm else 0.0
+        settled_cost = round(sm["settled_buy_cost"], 2) if sm else 0.0
+        settled_cycles = sm["settled_cycles"] if sm else 0
+        win_cycles = sm["win_cycles"] if sm else 0
+        ret_pct = round((real_pnl / settled_cost) * 100.0, 2) if settled_cost > 0 else None
+        win_rate = round((win_cycles / settled_cycles) * 100.0, 1) if settled_cycles > 0 else None
+        avg_hold = (
+            round(sm["holding_days_sum"] / sm["holding_days_count"], 1)
+            if (sm and sm["holding_days_count"] > 0)
+            else None
+        )
+
+        brokers_set = set()
+        if hm:
+            brokers_set.update(hm["brokers"])
+        if sm:
+            brokers_set.update(sm["brokers"])
+        if tm:
+            brokers_set.update(tm["brokers"])
+
+        tot_buy_txns += buy_txns
+        tot_sell_txns += sell_txns
+        tot_curr_val += curr_val
+        tot_inv_val += inv_val
+        tot_realized += real_pnl
+        tot_settled_cost += settled_cost
+        tot_unrealized += unreal_pnl
+        if settled_cycles > 0:
+            settled_stocks += 1
+            if real_pnl > 0:
+                profitable_stocks += 1
+
+        display_name = scrip[:-3] if scrip.upper().endswith("-EQ") else scrip
+
+        stocks.append({
+            "script": scrip,
+            "display_name": display_name,
+            "status": "Active" if is_active else "Inactive",
+            "brokers": sorted(list(brokers_set)),
+            "current_qty": curr_qty,
+            "current_value": curr_val,
+            "invested_value": inv_val,
+            "buy_txn_count": buy_txns,
+            "sell_txn_count": sell_txns,
+            "total_txn_count": total_txns,
+            "raw_txn_count": raw_txns,
+            "buy_value": buy_val,
+            "sell_value": sell_val,
+            "realized_pnl": real_pnl,
+            "settled_buy_cost": settled_cost,
+            "return_pct": ret_pct,
+            "settled_cycles": settled_cycles,
+            "win_cycles": win_cycles,
+            "win_rate_pct": win_rate,
+            "avg_holding_days": avg_hold,
+            "unrealized_pnl": unreal_pnl,
+            "unrealized_pnl_pct": unreal_pct,
+            "total_pnl": round(real_pnl + unreal_pnl, 2),
+            "first_trade_date": tm["first_date"].isoformat() if tm else None,
+            "last_trade_date": tm["last_date"].isoformat() if tm else None,
+        })
+
+    # Default sort: most actively traded stocks first, then highest absolute realized P&L
+    stocks.sort(key=lambda r: (r["total_txn_count"], abs(r["realized_pnl"]), r["current_value"]), reverse=True)
+
+    weighted_ret_pct = round((tot_realized / tot_settled_cost) * 100.0, 2) if tot_settled_cost > 0 else 0.0
+    unreal_total_pct = round((tot_unrealized / tot_inv_val) * 100.0, 2) if tot_inv_val > 0 else 0.0
+
+    return {
+        "stocks": stocks,
+        "summary": {
+            "total_stocks": len(stocks),
+            "active_stocks": tot_active,
+            "inactive_stocks": tot_inactive,
+            "total_txns": tot_buy_txns + tot_sell_txns,
+            "total_buy_txns": tot_buy_txns,
+            "total_sell_txns": tot_sell_txns,
+            "total_current_value": round(tot_curr_val, 2),
+            "total_invested_value": round(tot_inv_val, 2),
+            "total_realized_pnl": round(tot_realized, 2),
+            "total_settled_buy_cost": round(tot_settled_cost, 2),
+            "weighted_return_pct": weighted_ret_pct,
+            "total_unrealized_pnl": round(tot_unrealized, 2),
+            "unrealized_pnl_pct": unreal_total_pct,
+            "combined_pnl": round(tot_realized + tot_unrealized, 2),
+            "profitable_stocks": profitable_stocks,
+            "settled_stocks": settled_stocks,
+            "stock_win_rate_pct": round((profitable_stocks / settled_stocks) * 100.0, 1) if settled_stocks > 0 else 0.0,
+        },
+        "brokers_available": brokers_available,
+        "min_date": global_min_date,
+        "max_date": global_max_date,
+    }
+
+
 # --- Analytics Dashboard Endpoint ---
 
 @router.get("/analytics")
@@ -5569,6 +5912,306 @@ def get_commodity_summary(
         return get_commodity_futures_data(db=db, force_refresh=refresh)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to load commodity summary: {str(e)}")
+
+
+# --- Stock Backtesting (LIFO Grid / Dip-Buying Simulation) ---
+
+@router.get("/backtest/{scrip}")
+def run_stock_backtest(
+    scrip: str,
+    start_date: str = "2025-01-01",
+    end_date: Optional[str] = None,
+    tranche_amount: float = 25000.0,
+    dip_pct: float = 5.0,
+    target_pct: float = 5.0,
+    max_tranches: int = 5,
+    dma_period: int = 50,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Runs a daily-close LIFO Grid / Dip-Buying backtest for the selected stock
+    using Yahoo Finance historical daily closing prices, and overlays the user's
+    actual historical Buy/Sell trades from the database for variance analysis.
+    """
+    try:
+        from datetime import date as date_cls
+        from services.backtest_engine import run_lifo_grid_backtest
+
+        result = run_lifo_grid_backtest(
+            scrip=scrip,
+            start_date=start_date,
+            end_date=end_date,
+            tranche_amount=tranche_amount,
+            dip_pct=dip_pct,
+            target_pct=target_pct,
+            max_tranches=max_tranches,
+            dma_period=dma_period,
+        )
+
+        # Fetch user's actual transactions for this stock to overlay & compute variance
+        txs = db.query(Transaction).filter(Transaction.script == scrip).all()
+        price_series = result.get("price_series") or []
+        sim_start_iso = result["params"]["start_date"]
+        sim_end_iso = result["params"]["end_date"]
+
+        # Map dates in price_series -> index
+        date_to_idx = {pt["date"]: idx for idx, pt in enumerate(price_series)}
+        series_dates_obj = [date_cls.fromisoformat(pt["date"]) for pt in price_series]
+
+        def _snap_date_idx(d_iso: str) -> int:
+            if d_iso in date_to_idx:
+                return date_to_idx[d_iso]
+            try:
+                target_d = date_cls.fromisoformat(d_iso)
+            except Exception:
+                return -1
+            best_i = -1
+            best_diff = 999
+            for i, sd in enumerate(series_dates_obj):
+                diff = abs((sd - target_d).days)
+                if diff <= 2 and diff < best_diff:
+                    best_diff = diff
+                    best_i = i
+            return best_i
+
+        # Initialize actual trade fields on every daily point
+        for pt in price_series:
+            pt["actual_buy_qty"] = 0.0
+            pt["actual_buy_val"] = 0.0
+            pt["actual_buy_avg_price"] = None
+            pt["actual_buy_brokers"] = []
+            pt["actual_sell_qty"] = 0.0
+            pt["actual_sell_val"] = 0.0
+            pt["actual_sell_avg_price"] = None
+            pt["actual_sell_brokers"] = []
+
+        actual_buy_val_total = 0.0
+        actual_sell_val_total = 0.0
+        for t in txs:
+            if not t.transaction_date:
+                continue
+            d_iso = t.transaction_date.date().isoformat()
+            if d_iso < sim_start_iso or d_iso > sim_end_iso:
+                continue
+            idx = _snap_date_idx(d_iso)
+            if idx == -1:
+                continue
+            pt = price_series[idx]
+            qty = float(t.quantity or 0.0)
+            price = float(t.price or 0.0)
+            val = qty * price
+            bs = (t.buy_sell or "").upper()
+            if bs == "BUY" and qty > 0:
+                pt["actual_buy_qty"] += qty
+                pt["actual_buy_val"] += val
+                actual_buy_val_total += val
+                if t.broker and t.broker not in pt["actual_buy_brokers"]:
+                    pt["actual_buy_brokers"].append(t.broker)
+            elif bs == "SELL" and qty > 0:
+                pt["actual_sell_qty"] += qty
+                pt["actual_sell_val"] += val
+                actual_sell_val_total += val
+                if t.broker and t.broker not in pt["actual_sell_brokers"]:
+                    pt["actual_sell_brokers"].append(t.broker)
+
+        # Finalize actual averages & collect signal/actual date lists for ±3-day variance matching
+        MATCH_WINDOW_DAYS = 3
+        bt_buy_dates = []
+        bt_sell_dates = []
+        actual_buy_dates = []
+        actual_sell_dates = []
+
+        for pt, d_obj in zip(price_series, series_dates_obj):
+            if pt["actual_buy_qty"] > 0:
+                pt["actual_buy_avg_price"] = round(pt["actual_buy_val"] / pt["actual_buy_qty"], 2)
+                pt["actual_buy_qty"] = round(pt["actual_buy_qty"], 2)
+                pt["actual_buy_val"] = round(pt["actual_buy_val"], 2)
+                actual_buy_dates.append(d_obj)
+            if pt["actual_sell_qty"] > 0:
+                pt["actual_sell_avg_price"] = round(pt["actual_sell_val"] / pt["actual_sell_qty"], 2)
+                pt["actual_sell_qty"] = round(pt["actual_sell_qty"], 2)
+                pt["actual_sell_val"] = round(pt["actual_sell_val"], 2)
+                actual_sell_dates.append(d_obj)
+            if pt.get("buy_price") is not None:
+                bt_buy_dates.append(d_obj)
+            if pt.get("sell_price") is not None:
+                bt_sell_dates.append(d_obj)
+
+        def _has_near(target_d, date_list):
+            return any(abs((d - target_d).days) <= MATCH_WINDOW_DAYS for d in date_list)
+
+        bt_buys_matched = 0
+        bt_buys_missed = 0
+        bt_sells_matched = 0
+        bt_sells_missed = 0
+        actual_buys_matched = 0
+        actual_buys_extra = 0
+        actual_sells_matched = 0
+        actual_sells_extra = 0
+
+        for pt, d_obj in zip(price_series, series_dates_obj):
+            if pt.get("buy_price") is not None:
+                matched = _has_near(d_obj, actual_buy_dates)
+                pt["bt_buy_matched"] = matched
+                if matched:
+                    bt_buys_matched += 1
+                else:
+                    bt_buys_missed += 1
+            else:
+                pt["bt_buy_matched"] = None
+
+            if pt.get("sell_price") is not None:
+                matched = _has_near(d_obj, actual_sell_dates)
+                pt["bt_sell_matched"] = matched
+                if matched:
+                    bt_sells_matched += 1
+                else:
+                    bt_sells_missed += 1
+            else:
+                pt["bt_sell_matched"] = None
+
+            if pt["actual_buy_qty"] > 0:
+                matched = _has_near(d_obj, bt_buy_dates)
+                pt["actual_buy_matched"] = matched
+                if matched:
+                    actual_buys_matched += 1
+                else:
+                    actual_buys_extra += 1
+            else:
+                pt["actual_buy_matched"] = None
+
+            if pt["actual_sell_qty"] > 0:
+                matched = _has_near(d_obj, bt_sell_dates)
+                pt["actual_sell_matched"] = matched
+                if matched:
+                    actual_sells_matched += 1
+                else:
+                    actual_sells_extra += 1
+            else:
+                pt["actual_sell_matched"] = None
+
+        # Compute actual LIFO realized P&L in the same simulation date window
+        actual_realized_pnl = 0.0
+        actual_settled_cost = 0.0
+        if txs:
+            sett = compute_lifo_settlement(txs)
+            for r in sett:
+                if r.get("pnl") is None or r.get("sell_date") is None:
+                    continue
+                sd = r["sell_date"]
+                sd_iso = sd.date().isoformat() if isinstance(sd, datetime) else str(sd)[:10]
+                if sim_start_iso <= sd_iso <= sim_end_iso:
+                    actual_realized_pnl += float(r["pnl"])
+                    actual_settled_cost += float(r.get("price") or 0.0) * float(r.get("qty") or 0.0)
+
+        actual_return_pct = (
+            round((actual_realized_pnl / actual_settled_cost) * 100.0, 2)
+            if actual_settled_cost > 0
+            else None
+        )
+
+        result["actual_variance"] = {
+            "match_window_days": MATCH_WINDOW_DAYS,
+            "bt_buys": len(bt_buy_dates),
+            "bt_buys_matched": bt_buys_matched,
+            "bt_buys_missed": bt_buys_missed,
+            "bt_sells": len(bt_sell_dates),
+            "bt_sells_matched": bt_sells_matched,
+            "bt_sells_missed": bt_sells_missed,
+            "actual_buys": len(actual_buy_dates),
+            "actual_buys_matched": actual_buys_matched,
+            "actual_buys_extra": actual_buys_extra,
+            "actual_sells": len(actual_sell_dates),
+            "actual_sells_matched": actual_sells_matched,
+            "actual_sells_extra": actual_sells_extra,
+            "actual_buy_value": round(actual_buy_val_total, 2),
+            "actual_sell_value": round(actual_sell_val_total, 2),
+            "actual_realized_pnl": round(actual_realized_pnl, 2),
+            "actual_return_pct": actual_return_pct,
+        }
+
+        return result
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Backtest failed for {scrip}: {str(e)}")
+
+
+@router.get("/stock-summary/{scrip}/daily-trend")
+def get_stock_daily_trend(
+    scrip: str,
+    start_date: Optional[str] = None,
+    dma_period: int = 50,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Returns daily closing prices and rolling 50-DMA for `scrip` from `start_date`
+    (defaulting to the earlier of 2025-01-01 or the stock's first transaction date)
+    to today, for plotting the Daily Trend chart with actual Buy/Sell overlays.
+    """
+    from datetime import date as date_cls, timedelta
+    from services.backtest_engine import fetch_daily_close_history
+
+    dma_period = max(5, min(250, int(dma_period)))
+    today_dt = date_cls.today()
+
+    if start_date:
+        start_dt = date_cls.fromisoformat(start_date[:10])
+    else:
+        default_start = date_cls(2025, 1, 1)
+        earliest_tx = (
+            db.query(Transaction.transaction_date)
+            .filter(Transaction.script == scrip)
+            .order_by(Transaction.transaction_date.asc())
+            .first()
+        )
+        if earliest_tx and earliest_tx[0]:
+            tx_dt = earliest_tx[0].date()
+            start_dt = min(default_start, tx_dt)
+        else:
+            start_dt = default_start
+
+    lookback_days = max(140, int(dma_period * 2.2) + 45)
+    fetch_from = start_dt - timedelta(days=lookback_days)
+
+    try:
+        resolved_ticker, full_series = fetch_daily_close_history(scrip, fetch_from, today_dt)
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch daily trend for {scrip}: {str(e)}")
+
+    closes = [c for _, c in full_series]
+    dma_vals = []
+    running_sum = 0.0
+    for idx, c in enumerate(closes):
+        running_sum += c
+        if idx >= dma_period:
+            running_sum -= closes[idx - dma_period]
+        dma_vals.append(round(running_sum / dma_period, 2) if idx >= dma_period - 1 else None)
+
+    start_iso = start_dt.isoformat()
+    series = [
+        {
+            "date": d_str,
+            "close": round(c, 2),
+            "dma50": dma,
+        }
+        for (d_str, c), dma in zip(full_series, dma_vals)
+        if d_str >= start_iso
+    ]
+
+    return {
+        "scrip": scrip,
+        "yahoo_ticker": resolved_ticker,
+        "dma_period": dma_period,
+        "start_date": start_iso,
+        "series": series,
+    }
+
+
 
 
 

@@ -26,6 +26,8 @@ const Analytics = lazy(() => import('./pages/Analytics'));
 const AuditLogs = lazy(() => import('./pages/AuditLogs'));
 const Settings = lazy(() => import('./pages/Settings'));
 const StockSummary = lazy(() => import('./pages/StockSummary'));
+const StockSummaryOverview = lazy(() => import('./pages/StockSummaryOverview'));
+const BacktestResults = lazy(() => import('./pages/BacktestResults'));
 const OrderBook = lazy(() => import('./pages/OrderBook'));
 const MutualFunds = lazy(() => import('./pages/MutualFunds'));
 const MutualFundsV1 = lazy(() => import('./pages/MutualFundsV1'));
@@ -87,6 +89,7 @@ import AccountBalanceIcon from '@mui/icons-material/AccountBalance';
 import NotificationsActiveIcon from '@mui/icons-material/NotificationsActive';
 import CandlestickChartIcon from '@mui/icons-material/CandlestickChart';
 import NewspaperIcon from '@mui/icons-material/Newspaper';
+import TableChartIcon from '@mui/icons-material/TableChart';
 
 const drawerWidth = 260;
 
@@ -214,11 +217,17 @@ function App() {
     const params = new URLSearchParams(window.location.search);
     return params.get('stock') || null;
   });
+  const [stockDetailReturnTab, setStockDetailReturnTab] = useState<string>('holdings');
 
   useEffect(() => {
     if (activeTab === 'stock-summary' && selectedStock) {
       const cleanName = selectedStock.endsWith('-EQ') ? selectedStock.slice(0, -3) : selectedStock;
       document.title = `${cleanName} | Stock Summary`;
+    } else if (activeTab === 'backtest' && selectedStock) {
+      const cleanName = selectedStock.endsWith('-EQ') ? selectedStock.slice(0, -3) : selectedStock;
+      document.title = `${cleanName} | BackTesting`;
+    } else if (activeTab === 'stock-summary-all') {
+      document.title = 'Stock Summary | Antigravity';
     } else if (activeTab === 'watchlist') {
       document.title = 'Watchlist | Antigravity';
     } else if (activeTab === 'holdings') {
@@ -469,8 +478,19 @@ function App() {
 
   // Navigate to Stock Summary detailed view
   const handleViewStock = useCallback((scrip: string) => {
+    setActiveTab((prev) => {
+      if (prev !== 'stock-summary' && prev !== 'backtest') {
+        setStockDetailReturnTab(prev);
+      }
+      return 'stock-summary';
+    });
     setSelectedStock(scrip);
-    setActiveTab('stock-summary');
+  }, []);
+
+  // Navigate to dedicated Backtest Results view for the selected stock
+  const handleRunBacktest = useCallback((scrip: string) => {
+    setSelectedStock(scrip);
+    setActiveTab('backtest');
   }, []);
 
   // Open Stock Summary detailed view in a new browser tab (used from Watchlist)
@@ -503,6 +523,8 @@ function App() {
               return <Dashboard onViewStock={handleViewStock} onScrape={triggerScrape} />;
             case 'holdings':
               return <Holdings onViewStock={handleViewStock} onScrape={triggerScrape} showToast={showToast} />;
+            case 'stock-summary-all':
+              return <StockSummaryOverview onViewStock={handleViewStock} />;
             case 'fo-trading':
               return <FOTrading showToast={showToast} />;
             case 'commodity':
@@ -537,10 +559,22 @@ function App() {
               return selectedStock ? (
                 <StockSummary 
                   scrip={selectedStock} 
-                  onBack={() => setActiveTab('holdings')} 
+                  onBack={() => setActiveTab(stockDetailReturnTab || 'holdings')} 
                   scripList={Array.from(new Set(allHoldings.map((h: any) => h.script))).sort((a: string, b: string) => a.localeCompare(b))}
                   onSelectScrip={handleViewStock}
                   onRefreshData={() => fetchAllData(false)}
+                  onRunBacktest={handleRunBacktest}
+                />
+              ) : (
+                <Dashboard onViewStock={handleViewStock} onScrape={triggerScrape} />
+              );
+            case 'backtest':
+              return selectedStock ? (
+                <BacktestResults
+                  scrip={selectedStock}
+                  onBack={() => setActiveTab('stock-summary')}
+                  scripList={Array.from(new Set(allHoldings.map((h: any) => h.script))).sort((a: string, b: string) => a.localeCompare(b))}
+                  onSelectScrip={(s) => setSelectedStock(s)}
                 />
               ) : (
                 <Dashboard onViewStock={handleViewStock} onScrape={triggerScrape} />
@@ -573,6 +607,10 @@ function App() {
             <Typography variant="h6" noWrap component="div" sx={{ fontWeight: 600 }}>
               {activeTab === 'stock-summary'
                 ? `Details: ${selectedStock}`
+                : activeTab === 'backtest'
+                ? `BackTesting: ${selectedStock}`
+                : activeTab === 'stock-summary-all'
+                ? 'STOCK SUMMARY'
                 : activeTab === 'fo-trading'
                 ? 'F&O TRADING (NIFTY - ZERODHA)'
                 : activeTab === 'commodity'
@@ -642,6 +680,7 @@ function App() {
             {[
               { id: 'dashboard', text: 'Dashboard', icon: <DashboardIcon /> },
               { id: 'holdings', text: 'Live Holdings', icon: <AccountBalanceWalletIcon /> },
+              { id: 'stock-summary-all', text: 'Stock Summary', icon: <TableChartIcon /> },
               { id: 'latest-news', text: 'Latest News', icon: <NewspaperIcon /> },
               { id: 'fo-trading', text: 'F&O Trading (Nifty)', icon: <CandlestickChartIcon /> },
               { id: 'commodity', text: 'Commodity', icon: <CandlestickChartIcon /> },

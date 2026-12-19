@@ -25,8 +25,9 @@ import CloseIcon from '@mui/icons-material/Close';
 import CameraAltIcon from '@mui/icons-material/CameraAlt';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import RefreshIcon from '@mui/icons-material/Refresh';
+import ScienceIcon from '@mui/icons-material/Science';
 import {
-  ResponsiveContainer, BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip as RechartsTooltip, CartesianGrid, LabelList, Cell, ReferenceLine
+  ResponsiveContainer, BarChart, Bar, LineChart, Line, ComposedChart, Legend, XAxis, YAxis, Tooltip as RechartsTooltip, CartesianGrid, LabelList, Cell, ReferenceLine
 } from 'recharts';
 
 interface StockSummaryProps {
@@ -35,6 +36,7 @@ interface StockSummaryProps {
   scripList?: string[];
   onSelectScrip?: (scrip: string) => void;
   onRefreshData?: () => void;
+  onRunBacktest?: (scrip: string) => void;
 }
 
 const BOOKMARK_COLORS: { key: string; color: string; label: string }[] = [
@@ -69,7 +71,8 @@ const StockSummary: React.FC<StockSummaryProps> = ({
   onBack,
   scripList,
   onSelectScrip,
-  onRefreshData
+  onRefreshData,
+  onRunBacktest
 }) => {
   const dispatch = useAppDispatch();
   const [data, setData] = useState<any>(null);
@@ -77,8 +80,11 @@ const StockSummary: React.FC<StockSummaryProps> = ({
   const [error, setError] = useState('');
 
   const [chartMode, setChartMode] = useState<'qty' | 'price'>('qty');
-  const [chartTab, setChartTab] = useState<0 | 1>(0); // 0 = Transaction Flow & Realized Profitability, 1 = Cumulative Holding Value Trend
+  const [chartTab, setChartTab] = useState<0 | 1 | 2>(0); // 0 = Daily Trend, 1 = Transaction Flow & Realized Profitability, 2 = Cumulative Holding Value Trend
   const [cumChartMode, setCumChartMode] = useState<'invested' | 'market' | 'qty'>('invested');
+  const [dailyTrendRaw, setDailyTrendRaw] = useState<{ date: string; close: number; dma50: number | null }[]>([]);
+  const [dailyTrendLoading, setDailyTrendLoading] = useState<boolean>(false);
+  const [dailyTrendRange, setDailyTrendRange] = useState<'3M' | '6M' | '1Y' | 'ALL'>('ALL');
 
   // Target setting state for this scrip
   const [scripTargets, setScripTargets] = useState<any[]>([]);
@@ -257,13 +263,143 @@ const StockSummary: React.FC<StockSummaryProps> = ({
     }
   }, []);
 
+  const loadDailyTrend = useCallback(async () => {
+    if (!scrip) return;
+    try {
+      setDailyTrendLoading(true);
+      const res = await axios.get(`/api/stock-summary/${encodeURIComponent(scrip)}/daily-trend`);
+      setDailyTrendRaw(res.data?.series || []);
+    } catch (e) {
+      console.error('Failed to load daily trend:', e);
+      setDailyTrendRaw([]);
+    } finally {
+      setDailyTrendLoading(false);
+    }
+  }, [scrip]);
+
   useEffect(() => {
     loadStockData();
+    loadDailyTrend();
     loadScripTargets();
     loadCategories();
     loadNote();
     loadAttachments();
   }, [scrip]);
+
+  // Merge user's actual Buy/Sell transactions onto the daily Close + 50-DMA series
+  const dailyTrendChartData = useMemo(() => {
+    if (!dailyTrendRaw || dailyTrendRaw.length === 0) return [];
+
+    // Apply quick timeframe slice
+    let sliced = dailyTrendRaw;
+    if (dailyTrendRange !== 'ALL') {
+      const daysBack = dailyTrendRange === '3M' ? 92 : dailyTrendRange === '6M' ? 183 : 366;
+      const cutoff = new Date();
+      cutoff.setDate(cutoff.getDate() - daysBack);
+      const cutoffIso = cutoff.toISOString().slice(0, 10);
+      sliced = dailyTrendRaw.filter((pt) => pt.date >= cutoffIso);
+    }
+
+    const dateIndexMap = new Map<string, number>();
+    sliced.forEach((pt, idx) => dateIndexMap.set(pt.date, idx));
+
+    const findNearestIdx = (iso: string): number => {
+      const exact = dateIndexMap.get(iso);
+      if (exact !== undefined) return exact;
+      // Snap special trading days (e.g. weekend/Muhurat) to nearest trading day within ±2 days
+      const targetMs = new Date(iso).getTime();
+      let bestIdx = -1;
+      let bestDiff = Infinity;
+      for (let i = 0; i < sliced.length; i++) {
+        const diff = Math.abs(new Date(sliced[i].date).getTime() - targetMs);
+        if (diff <= 2 * 86400000 && diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    };
+
+    const enriched = sliced.map((pt) => ({
+      ...pt,
+      buyQty: 0,
+      buyVal: 0,
+      buyAvgPrice: null as number | null,
+      buyBrokers: [] as string[],
+      sellQty: 0,
+      sellVal: 0,
+      sellAvgPrice: null as number | null,
+      sellBrokers: [] as string[],
+    }));
+
+    const timeline: any[] = data?.timeline ?? [];
+    for (const tx of timeline) {
+      if (!tx.date) continue;
+      const dStr = String(tx.date).slice(0, 10);
+      const idx = findNearestIdx(dStr);
+      if (idx === -1) continue;
+      const pt = enriched[idx];
+      const qty = Number(tx.quantity || 0);
+      const price = Number(tx.price || 0);
+      const val = qty * price;
+      const bs = String(tx.buy_sell || '').toUpperCase();
+      if (bs === 'BUY' && qty > 0) {
+        pt.buyQty += qty;
+        pt.buyVal += val;
+        if (tx.broker && !pt.buyBrokers.includes(tx.broker)) pt.buyBrokers.push(tx.broker);
+      } else if (bs === 'SELL' && qty > 0) {
+        pt.sellQty += qty;
+        pt.sellVal += val;
+        if (tx.broker && !pt.sellBrokers.includes(tx.broker)) pt.sellBrokers.push(tx.broker);
+      }
+    }
+
+    for (const pt of enriched) {
+      if (pt.buyQty > 0) pt.buyAvgPrice = Number((pt.buyVal / pt.buyQty).toFixed(2));
+      if (pt.sellQty > 0) pt.sellAvgPrice = Number((pt.sellVal / pt.sellQty).toFixed(2));
+    }
+
+    return enriched;
+  }, [dailyTrendRaw, dailyTrendRange, data?.timeline]);
+
+  const dailyTrendCounts = useMemo(() => {
+    let buys = 0;
+    let sells = 0;
+    for (const pt of dailyTrendChartData) {
+      if (pt.buyQty > 0) buys++;
+      if (pt.sellQty > 0) sells++;
+    }
+    return { buys, sells };
+  }, [dailyTrendChartData]);
+
+  const renderDailyTrendDot = (props: any) => {
+    const { cx, cy, payload, index } = props;
+    if (cx == null || cy == null || !payload) return <g key={`dt-empty-${index}`} />;
+    const hasBuy = payload.buyQty > 0;
+    const hasSell = payload.sellQty > 0;
+    if (!hasBuy && !hasSell) return <g key={`dt-none-${index}`} />;
+
+    if (hasBuy && hasSell) {
+      return (
+        <g key={`dt-both-${payload.date}`}>
+          <circle cx={cx} cy={cy - 6} r={5.5} fill="#10b981" stroke="#ffffff" strokeWidth={1.6} />
+          <circle cx={cx} cy={cy + 6} r={5.5} fill="#f43f5e" stroke="#ffffff" strokeWidth={1.6} />
+        </g>
+      );
+    }
+    if (hasBuy) {
+      return (
+        <g key={`dt-buy-${payload.date}`}>
+          <circle cx={cx} cy={cy} r={6} fill="#10b981" stroke="#ffffff" strokeWidth={1.8} />
+        </g>
+      );
+    }
+    return (
+      <g key={`dt-sell-${payload.date}`}>
+        <circle cx={cx} cy={cy} r={6} fill="#f43f5e" stroke="#ffffff" strokeWidth={1.8} />
+      </g>
+    );
+  };
 
   const mfFunds: any[] = data?.mutual_funds?.funds ?? [];
   const mfMonths: string[] = data?.mutual_funds?.months ?? [];
@@ -1077,9 +1213,37 @@ const StockSummary: React.FC<StockSummaryProps> = ({
         )}
       </Box>
 
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, mb: 0.5 }}>
-        <Typography variant="h5" sx={{ fontWeight: 700 }}>{scrip}</Typography>
-        {renderScreenerActions(scrip)}
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1.5, mb: 0.5 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap' }}>
+          <Typography variant="h5" sx={{ fontWeight: 700 }}>{scrip}</Typography>
+          {renderScreenerActions(scrip)}
+          {onRunBacktest && (
+            <Tooltip title="Run LIFO Grid / Dip-Buying historical backtest from Jan 1, 2025 to today" arrow>
+              <Button
+                variant="contained"
+                size="small"
+                startIcon={<ScienceIcon sx={{ fontSize: 17 }} />}
+                onClick={() => onRunBacktest(scrip)}
+                sx={{
+                  ml: 0.75,
+                  height: 30,
+                  px: 1.75,
+                  borderRadius: 1.5,
+                  fontWeight: 700,
+                  fontSize: 12.5,
+                  textTransform: 'none',
+                  background: 'linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%)',
+                  boxShadow: '0 2px 10px rgba(139, 92, 246, 0.35)',
+                  '&:hover': {
+                    background: 'linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%)',
+                  },
+                }}
+              >
+                BackTesting
+              </Button>
+            </Tooltip>
+          )}
+        </Box>
       </Box>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>Stock Summary & Settlement History</Typography>
 
@@ -1137,7 +1301,7 @@ const StockSummary: React.FC<StockSummaryProps> = ({
       </Grid>
 
       {/* Chart Section */}
-      {chartData.length > 0 && (
+      {(chartData.length > 0 || dailyTrendChartData.length > 0 || dailyTrendLoading) && (
         <Card sx={{ background: 'rgba(22,24,36,0.7)', border: '1px solid #2a2e43', borderRadius: 2, mb: 3 }}>
           <CardContent sx={{ p: 3 }}>
             <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 3, flexWrap: 'wrap', gap: 2, borderBottom: '1px solid #2a2e43', pb: 1 }}>
@@ -1150,7 +1314,7 @@ const StockSummary: React.FC<StockSummaryProps> = ({
                 }}
               >
                 <Tab
-                  label="Transaction Flow & Realized Profitability"
+                  label="Daily Trend"
                   sx={{
                     minHeight: 40,
                     textTransform: 'none',
@@ -1162,7 +1326,7 @@ const StockSummary: React.FC<StockSummaryProps> = ({
                   }}
                 />
                 <Tab
-                  label="Cumulative Holding Value Trend"
+                  label="Transaction Flow & Realized Profitability"
                   sx={{
                     minHeight: 40,
                     textTransform: 'none',
@@ -1173,9 +1337,52 @@ const StockSummary: React.FC<StockSummaryProps> = ({
                     px: 1.5,
                   }}
                 />
+                <Tab
+                  label="Cumulative Holding Value Trend"
+                  sx={{
+                    minHeight: 40,
+                    textTransform: 'none',
+                    fontWeight: 600,
+                    fontSize: 15,
+                    color: chartTab === 2 ? '#f8fafc' : '#64748b',
+                    '&.Mui-selected': { color: '#f8fafc' },
+                    px: 1.5,
+                  }}
+                />
               </Tabs>
 
               {chartTab === 0 ? (
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap' }}>
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, fontSize: 12 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                      <Box sx={{ width: 10, height: 10, borderRadius: '50%', bgcolor: '#10b981', border: '1.5px solid #fff' }} />
+                      <span style={{ color: '#cbd5e1', fontWeight: 600 }}>Buy ({dailyTrendCounts.buys})</span>
+                    </Box>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+                      <Box sx={{ width: 10, height: 10, borderRadius: '50%', bgcolor: '#f43f5e', border: '1.5px solid #fff' }} />
+                      <span style={{ color: '#cbd5e1', fontWeight: 600 }}>Sell ({dailyTrendCounts.sells})</span>
+                    </Box>
+                  </Box>
+                  <Box sx={{ display: 'flex', gap: 0.5 }}>
+                    {(['3M', '6M', '1Y', 'ALL'] as const).map((r) => (
+                      <Chip
+                        key={r}
+                        label={r === 'ALL' ? 'All' : r}
+                        size="small"
+                        clickable
+                        onClick={() => setDailyTrendRange(r)}
+                        sx={{
+                          height: 24,
+                          fontSize: 11.5,
+                          fontWeight: 700,
+                          bgcolor: dailyTrendRange === r ? '#2962ff' : 'rgba(255,255,255,0.05)',
+                          color: dailyTrendRange === r ? '#fff' : '#94a3b8',
+                        }}
+                      />
+                    ))}
+                  </Box>
+                </Box>
+              ) : chartTab === 1 ? (
                 <RadioGroup
                   row
                   value={chartMode}
@@ -1220,6 +1427,120 @@ const StockSummary: React.FC<StockSummaryProps> = ({
             </Box>
 
             {chartTab === 0 ? (
+              dailyTrendLoading ? (
+                <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 340 }}>
+                  <CircularProgress size={32} />
+                </Box>
+              ) : dailyTrendChartData.length > 0 ? (
+                <ResponsiveContainer width="100%" height={340}>
+                  <ComposedChart data={dailyTrendChartData} margin={{ top: 14, right: 20, left: 10, bottom: 10 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#2a2e43" />
+                    <XAxis
+                      dataKey="date"
+                      tickFormatter={(v) => {
+                        const parts = String(v).split('-');
+                        return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0].slice(2)}` : v;
+                      }}
+                      tick={{ fill: '#94a3b8', fontSize: 11.5 }}
+                      minTickGap={35}
+                    />
+                    <YAxis
+                      domain={['auto', 'auto']}
+                      tick={{ fill: '#94a3b8', fontSize: 11.5 }}
+                      tickFormatter={(v) => `₹${Math.round(Number(v)).toLocaleString('en-IN')}`}
+                      width={74}
+                    />
+                    <RechartsTooltip
+                      content={({ active, payload }) => {
+                        if (!active || !payload || !payload.length) return null;
+                        const pt = payload[0].payload;
+                        const dmaDiffPct =
+                          pt.dma50 && pt.dma50 > 0 ? ((pt.close - pt.dma50) / pt.dma50) * 100 : null;
+                        const parts = String(pt.date).split('-');
+                        const dateDisp = parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : pt.date;
+
+                        return (
+                          <Box
+                            sx={{
+                              bgcolor: '#161824',
+                              border: '1px solid #2a2e43',
+                              borderRadius: 1.5,
+                              px: 1.75,
+                              py: 1.25,
+                              boxShadow: '0 8px 24px rgba(0,0,0,0.55)',
+                            }}
+                          >
+                            <Typography sx={{ fontWeight: 800, color: '#f8fafc', fontSize: 13, mb: 0.5 }}>
+                              {dateDisp}
+                            </Typography>
+                            <Typography sx={{ fontSize: 12.5, color: '#38bdf8', fontWeight: 700 }}>
+                              Close: ₹{Number(pt.close).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </Typography>
+                            {pt.dma50 != null && (
+                              <Typography sx={{ fontSize: 12.5, color: '#f59e0b' }}>
+                                50-DMA: ₹{Number(pt.dma50).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                {dmaDiffPct != null && (
+                                  <span style={{ color: dmaDiffPct >= 0 ? '#10b981' : '#ef4444', marginLeft: 6, fontWeight: 700 }}>
+                                    ({dmaDiffPct >= 0 ? '+' : ''}{dmaDiffPct.toFixed(1)}%)
+                                  </span>
+                                )}
+                              </Typography>
+                            )}
+                            {pt.buyQty > 0 && (
+                              <Box sx={{ mt: 0.6, pt: 0.6, borderTop: '1px solid #2a2e43' }}>
+                                <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: '#10b981' }}>
+                                  ▲ Bought {pt.buyQty} shares @ ₹{Number(pt.buyAvgPrice).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </Typography>
+                                <Typography sx={{ fontSize: 11.5, color: '#94a3b8' }}>
+                                  Value: {fmt(Math.round(pt.buyVal))}{pt.buyBrokers.length ? ` • ${pt.buyBrokers.join(', ')}` : ''}
+                                </Typography>
+                              </Box>
+                            )}
+                            {pt.sellQty > 0 && (
+                              <Box sx={{ mt: 0.6, pt: 0.6, borderTop: '1px solid #2a2e43' }}>
+                                <Typography sx={{ fontSize: 12.5, fontWeight: 800, color: '#f43f5e' }}>
+                                  ▼ Sold {pt.sellQty} shares @ ₹{Number(pt.sellAvgPrice).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                </Typography>
+                                <Typography sx={{ fontSize: 11.5, color: '#94a3b8' }}>
+                                  Value: {fmt(Math.round(pt.sellVal))}{pt.sellBrokers.length ? ` • ${pt.sellBrokers.join(', ')}` : ''}
+                                </Typography>
+                              </Box>
+                            )}
+                          </Box>
+                        );
+                      }}
+                    />
+                    <Legend wrapperStyle={{ fontSize: 12.5, paddingTop: 6 }} />
+                    <Line
+                      type="monotone"
+                      dataKey="dma50"
+                      name="50-DMA"
+                      stroke="#f59e0b"
+                      strokeWidth={1.8}
+                      strokeDasharray="5 4"
+                      dot={false}
+                      isAnimationActive={false}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="close"
+                      name="Close Price (₹)"
+                      stroke="#38bdf8"
+                      strokeWidth={2}
+                      dot={renderDailyTrendDot}
+                      activeDot={{ r: 5, fill: '#38bdf8', stroke: '#fff', strokeWidth: 1.5 }}
+                      isAnimationActive={false}
+                    />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              ) : (
+                <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: 320 }}>
+                  <Typography variant="body2" color="text.secondary">
+                    Daily price history not available for {scrip}.
+                  </Typography>
+                </Box>
+              )
+            ) : chartTab === 1 ? (
               <ResponsiveContainer width="100%" height={320}>
                 <BarChart data={chartData} margin={{ top: 36, right: 20, left: 10, bottom: 20 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#2a2e43" />
